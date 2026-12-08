@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         美团/大众点评商家后台数据导出工具
+// @name         美团经营宝后台数据导出工具
 // @namespace    https://github.com/C542829/meituan-data-export
-// @version      1.2.2
+// @version      1.2.3
 // @description  配置驱动的经营宝后台数据导出框架：支持「重发请求」与「原生翻页响应拦截」两种抓取策略（响应拦截含 URL 匹配 + 内容嗅探双通道），支持 门店×平台×日期区间 一键自动批量导出；内置常规评价与折叠评论模块，新增导出列表仅需追加配置
 // @author       C542829
 // @homepageURL  https://github.com/C542829/meituan-data-export
