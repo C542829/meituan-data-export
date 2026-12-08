@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         美团/大众点评商家后台数据导出工具
 // @namespace    https://github.com/C542829/meituan-data-export
-// @version      1.1.2
-// @description  配置驱动的经营宝后台数据导出框架：支持「重发请求」与「原生翻页响应拦截」两种抓取策略（响应拦截含 URL 匹配 + 内容嗅探双通道），自动分页收集并导出 JSON；内置常规评价与折叠评论模块，新增导出列表仅需追加配置
+// @version      1.2.0
+// @description  配置驱动的经营宝后台数据导出框架：支持「重发请求」与「原生翻页响应拦截」两种抓取策略（响应拦截含 URL 匹配 + 内容嗅探双通道），支持 门店×平台×日期区间 一键自动批量导出；内置常规评价与折叠评论模块，新增导出列表仅需追加配置
 // @author       C542829
 // @homepageURL  https://github.com/C542829/meituan-data-export
 // @supportURL   https://github.com/C542829/meituan-data-export/issues
@@ -59,7 +59,7 @@
       responseUrlPatterns: ['/pcbottomshopreview/'],
       pageParam: 'pageNo',
       sizeParam: 'pageSize',
-      listKeys: ['bottomReviewList', 'foldReviewList', 'foldList', 'foldedReviews'],
+      listKeys: ['bottomReviewList', 'foldReviewList', 'foldList', 'foldedReviews', 'reviewDetailDTOs'],
       exportPrefix: '美团折叠评价导出',
       jsonType: 'folded_reviews',
     },
@@ -815,6 +815,100 @@
     })()
   }
 
+  // 核心收集（供手动导出与自动批量导出复用）：假定缓冲区已有当前组合的最新响应，
+  // 驱动分页条逐页收集，返回全部条目；空数据/翻页失败时返回已收集部分
+  async function collectAllNativePages(module, maxPagesInput) {
+    const buffer = () => nativeResponses[module.id] || []
+    const usedSeqs = new Set()
+
+    // 1) 确保拿到第 1 页有数据的响应（缓冲区没有则点击页码 1 触发）
+    let entry = pickEntryForPage(module, 1, usedSeqs, true)
+    if (!entry) {
+      const sinceSeq = nativeSeq
+      const pager0 = findPagerContext()
+      if (!pager0 || !turnToPage(pager0, 1, false)) {
+        addLog('缓冲区中没有第 1 页数据响应，且无法驱动翻页，请回到第 1 页后重试', 'error')
+        return []
+      }
+      entry = await waitForEntryWithItems(module, sinceSeq, 10000)
+      if (!entry) {
+        addLog('点击页码 1 后未拦截到含数据的响应（当前组合可能确实没有数据）', 'warn')
+        return []
+      }
+    }
+    usedSeqs.add(entry.seq)
+
+    // 2) 计算总页数：优先响应内的 total 字段（遍历全部候选响应），兜底用分页条上的最大页码
+    const respPageSize = entry.pageSize || 10
+    let totalCount = null
+    let totalPages = null
+    for (const r of buffer()) {
+      const info = extractTotalInfo(r.json, r.pageSize || respPageSize)
+      if (info.totalPages !== null || info.totalCount !== null) {
+        totalCount = info.totalCount
+        totalPages = info.totalPages
+        break
+      }
+    }
+    if (totalPages === null) {
+      const pager = findPagerContext()
+      if (pager && pager.numbers.size > 0) {
+        totalPages = Math.max(...pager.numbers.keys())
+        addLog(`响应中未识别总页数，按分页条估算共 ${totalPages} 页`)
+      }
+    }
+    if (totalPages === null) totalPages = 1
+    totalPages = Math.max(1, Math.min(totalPages, maxPagesInput))
+    if (totalCount !== null) {
+      addLog(`系统共查询到 ${totalCount} 条${module.label}，预计抓取 ${totalPages} 页`)
+    } else {
+      addLog(`预计抓取 ${totalPages} 页`)
+    }
+
+    // 3) 逐页收集：缓冲区已有该页数据则直接取，否则驱动翻页并等待含数据的新响应
+    const collected = new Map() // pageNo -> items
+    let lastRequestedPage = 1
+    const firstList = extractListData(entry.json, module, true)
+    addLog(`第 1 页数据就绪：${firstList.length} 条`)
+    collected.set(1, firstList)
+    if (firstList.length > 0 && firstList.length < respPageSize && 1 < totalPages) {
+      addLog(`第 1 页数据不足一页，视为最后一页`)
+      totalPages = 1
+    }
+
+    for (let p = 2; p <= totalPages; p++) {
+      let pageEntry = pickEntryForPage(module, p, usedSeqs, false)
+      if (!pageEntry) {
+        const sinceSeq = nativeSeq
+        const pager = findPagerContext()
+        if (!pager || !turnToPage(pager, p, p === lastRequestedPage + 1)) {
+          addLog(`第 ${p} 页无法翻页，已收集 ${collected.size} 页后停止`, 'warn')
+          break
+        }
+        pageEntry = await waitForEntryWithItems(module, sinceSeq, 12000)
+        if (!pageEntry) {
+          addLog(`第 ${p} 页翻页后未拦截到含数据的响应（超时 12s），已收集 ${collected.size} 页后停止`, 'warn')
+          break
+        }
+        const turnDelay = Math.floor(Math.random() * 500 + 500)
+        await sleep(turnDelay)
+      }
+      usedSeqs.add(pageEntry.seq)
+      lastRequestedPage = p
+
+      const pageList = extractListData(pageEntry.json, module, true)
+      addLog(`第 ${p} 页数据就绪：${pageList.length} 条`)
+      collected.set(p, pageList)
+      if (pageList.length > 0 && pageList.length < respPageSize && p < totalPages) {
+        addLog(`第 ${p} 页数据不足一页，视为最后一页`)
+        break
+      }
+    }
+
+    // 4) 按页码升序合并
+    return [...collected.keys()].sort((a, b) => a - b).flatMap(k => collected.get(k) || [])
+  }
+
   async function runNativeScraping(module, maxPagesInput) {
     const buffer = () => nativeResponses[module.id] || []
 
@@ -826,94 +920,7 @@
     addLog('原生翻页模式：脚本将驱动页面分页条自动翻页，抓取期间请勿手动操作页面...')
 
     try {
-      const usedSeqs = new Set()
-
-      // 1) 确保拿到第 1 页有数据的响应（缓冲区没有则点击页码 1 触发）
-      let entry = pickEntryForPage(module, 1, usedSeqs, true)
-      if (!entry) {
-        const sinceSeq = nativeSeq
-        const pager0 = findPagerContext()
-        if (!pager0 || !turnToPage(pager0, 1, false)) {
-          addLog('缓冲区中没有第 1 页数据响应，且无法驱动翻页，请回到第 1 页后重试', 'error')
-          return
-        }
-        entry = await waitForEntryWithItems(module, sinceSeq, 10000)
-        if (!entry) {
-          addLog('点击页码 1 后未拦截到含数据的响应，请手动回到第 1 页后重试', 'error')
-          return
-        }
-      }
-      usedSeqs.add(entry.seq)
-
-      // 2) 计算总页数：优先响应内的 total 字段（遍历全部候选响应），兜底用分页条上的最大页码
-      const respPageSize = entry.pageSize || 10
-      let totalCount = null
-      let totalPages = null
-      for (const r of buffer()) {
-        const info = extractTotalInfo(r.json, r.pageSize || respPageSize)
-        if (info.totalPages !== null || info.totalCount !== null) {
-          totalCount = info.totalCount
-          totalPages = info.totalPages
-          break
-        }
-      }
-      if (totalPages === null) {
-        const pager = findPagerContext()
-        if (pager && pager.numbers.size > 0) {
-          totalPages = Math.max(...pager.numbers.keys())
-          addLog(`响应中未识别总页数，按分页条估算共 ${totalPages} 页`)
-        }
-      }
-      if (totalPages === null) totalPages = 1
-      totalPages = Math.max(1, Math.min(totalPages, maxPagesInput))
-      if (totalCount !== null) {
-        addLog(`系统共查询到 ${totalCount} 条${module.label}，预计抓取 ${totalPages} 页`)
-      } else {
-        addLog(`预计抓取 ${totalPages} 页`)
-      }
-
-      // 3) 逐页收集：缓冲区已有该页数据则直接取，否则驱动翻页并等待含数据的新响应
-      const collected = new Map() // pageNo -> items
-      let lastRequestedPage = 1
-      const firstList = extractListData(entry.json, module, true)
-      addLog(`第 1 页数据就绪：${firstList.length} 条`)
-      collected.set(1, firstList)
-      if (firstList.length > 0 && firstList.length < respPageSize && 1 < totalPages) {
-        addLog(`第 1 页数据不足一页，视为最后一页`)
-        totalPages = 1
-      }
-
-      for (let p = 2; p <= totalPages; p++) {
-        let pageEntry = pickEntryForPage(module, p, usedSeqs, false)
-        if (!pageEntry) {
-          const sinceSeq = nativeSeq
-          const pager = findPagerContext()
-          if (!pager || !turnToPage(pager, p, p === lastRequestedPage + 1)) {
-            addLog(`第 ${p} 页无法翻页，已收集 ${collected.size} 页后停止`, 'warn')
-            break
-          }
-          pageEntry = await waitForEntryWithItems(module, sinceSeq, 12000)
-          if (!pageEntry) {
-            addLog(`第 ${p} 页翻页后未拦截到含数据的响应（超时 12s），已收集 ${collected.size} 页后停止`, 'warn')
-            break
-          }
-          const turnDelay = Math.floor(Math.random() * 500 + 500)
-          await sleep(turnDelay)
-        }
-        usedSeqs.add(pageEntry.seq)
-        lastRequestedPage = p
-
-        const pageList = extractListData(pageEntry.json, module, true)
-        addLog(`第 ${p} 页数据就绪：${pageList.length} 条`)
-        collected.set(p, pageList)
-        if (pageList.length > 0 && pageList.length < respPageSize && p < totalPages) {
-          addLog(`第 ${p} 页数据不足一页，视为最后一页`)
-          break
-        }
-      }
-
-      // 4) 按页码升序合并导出
-      const allItems = [...collected.keys()].sort((a, b) => a - b).flatMap(k => collected.get(k) || [])
+      const allItems = await collectAllNativePages(module, maxPagesInput)
       addLog(`抓取完成！共收集 ${allItems.length} 条${module.label}数据，正在下载...`, 'success')
       exportToJson(allItems, module)
     } catch (err) {
@@ -961,7 +968,7 @@
     }
   }
 
-  function exportToJson(data, module) {
+  function exportToJson(data, module, suffix = '') {
     if (!data || data.length === 0) {
       addLog('暂无数据，跳过导出', 'warn')
       return
@@ -970,6 +977,7 @@
     const meta = {
       type: module ? module.jsonType : 'unknown',
       strategy: module ? module.strategy : 'unknown',
+      suffix: suffix || null,
       exportTime: new Date().toLocaleString(),
       totalCount: data.length,
       records: data,
@@ -984,18 +992,334 @@
       .toISOString()
       .replace(/[-:T.]/g, '')
       .slice(0, 14)
-    const prefix = module ? module.exportPrefix : '美团数据导出'
+    const base = module ? module.exportPrefix : '美团数据导出'
+    const filename = suffix ? `${base}_${suffix}_${timestamp}.json` : `${base}_${timestamp}.json`
     a.href = url
-    a.download = `${prefix}_${timestamp}.json`
+    a.download = filename
     document.body.appendChild(a)
     a.click()
     document.body.removeChild(a)
     URL.revokeObjectURL(url)
-    addLog(`JSON 文件（${prefix}）已导出成功！`, 'success')
+    addLog(`JSON 文件（${filename}）已导出成功！`, 'success')
   }
 
   // ----------------------------------------------------
-  // 6. UI 悬浮面板、最小化与本地状态恢复
+  // 6. 自动批量导出：门店 × 平台 × 日期区间 全自动遍历
+  //    驱动手段（均为页面原生交互，不重发任何请求）：
+  //    门店 = 打开「选择适用门店」弹窗按名称单选后确定；平台 = 点击点评/美团标签；
+  //    日期 = 向发布时间起止输入框写入 YYYY-MM-DD 并回车（页面自动触发查询）
+  // ----------------------------------------------------
+  let autoStopRequested = false
+  let isAutoRunning = false
+
+  function sleepWithStop(ms) {
+    return (async () => {
+      const deadline = Date.now() + ms
+      while (Date.now() < deadline && !autoStopRequested) await sleep(120)
+    })()
+  }
+
+  // 在 root 内寻找文本精确相等的可见叶子元素
+  function findLeafByText(text, root = document) {
+    const nodes = root.querySelectorAll('button, li, a, span, em, b, i, p, div, label')
+    for (const el of nodes) {
+      if (el.children.length > 0) continue
+      if ((el.textContent || '').trim() === text) {
+        const rect = el.getBoundingClientRect()
+        if (rect.width > 0 && rect.height > 0) return el
+      }
+    }
+    return null
+  }
+
+  // 读取当前门店名（筛选区第一个值含「店」的只读输入框）
+  function readCurrentShopName() {
+    const inputs = document.querySelectorAll('input[type=text], input:not([type])')
+    for (const input of inputs) {
+      const val = (input.value || '').trim()
+      if (val.endsWith('店）') || (val.endsWith('店') && val.includes('（'))) {
+        return val
+      }
+    }
+    return null
+  }
+
+  // 门店弹窗驱动 ------------------------------------------------------------------
+  function findShopTriggerInput() {
+    const name = readCurrentShopName()
+    if (!name) return null
+    const inputs = document.querySelectorAll('input[type=text], input:not([type])')
+    for (const input of inputs) {
+      if ((input.value || '').trim() === name) return input
+    }
+    return null
+  }
+
+  async function openShopModal() {
+    const trigger = findShopTriggerInput()
+    if (!trigger) {
+      addLog('未找到门店选择框，请确认当前处于被折叠评论列表页', 'error')
+      return null
+    }
+    dispatchClick(trigger)
+    // 等待弹窗出现（标题「选择适用门店」）
+    const deadline = Date.now() + 6000
+    while (Date.now() < deadline) {
+      const modal = findShopModal()
+      if (modal) return modal
+      await sleep(200)
+    }
+    addLog('点击门店选择框后弹窗未出现', 'error')
+    return null
+  }
+
+  function findShopModal() {
+    const title = findLeafByText('选择适用门店')
+    if (!title) return null
+    let node = title.parentElement
+    for (let level = 0; node && level < 10; level++, node = node.parentElement) {
+      const text = node.textContent || ''
+      if (text.includes('全部门店') && text.includes('确定') && text.includes('取消')) {
+        return node
+      }
+    }
+    return null
+  }
+
+  // 读取弹窗中的门店名列表（品牌门店名以「店）」或「店」结尾，剔除「全部门店」与省市名）
+  function readStoreNamesFromModal(modal) {
+    const names = []
+    const seen = new Set()
+    const nodes = modal.querySelectorAll('button, li, a, span, em, b, i, p, div, label')
+    for (const el of nodes) {
+      if (el.children.length > 0) continue
+      const text = (el.textContent || '').trim()
+      if (!text || text === '全部门店' || seen.has(text)) continue
+      if (text.endsWith('店）') || (text.endsWith('店') && text.includes('（'))) {
+        const rect = el.getBoundingClientRect()
+        if (rect.width > 0 && rect.height > 0) {
+          seen.add(text)
+          names.push(text)
+        }
+      }
+    }
+    return names
+  }
+
+  async function selectStoreByName(storeName) {
+    const modal = await openShopModal()
+    if (!modal) return false
+    const target = findLeafByText(storeName, modal)
+    if (!target) {
+      addLog(`门店弹窗中未找到「${storeName}」选项`, 'error')
+      return false
+    }
+    dispatchClick(target)
+    await sleep(250)
+    const confirmBtn = findLeafByText('确 定', modal) || findLeafByText('确定', modal)
+    if (!confirmBtn) {
+      addLog('门店弹窗中未找到「确定」按钮', 'error')
+      return false
+    }
+    dispatchClick(confirmBtn)
+    return true
+  }
+
+  async function enumerateStoreNames() {
+    const modal = await openShopModal()
+    if (!modal) return null
+    const names = readStoreNamesFromModal(modal)
+    // 取消关闭弹窗，避免误改当前选择
+    const cancelBtn = findLeafByText('取 消', modal) || findLeafByText('取消', modal)
+    if (cancelBtn) dispatchClick(cancelBtn)
+    await sleep(300)
+    return names
+  }
+
+  // 日期驱动 ------------------------------------------------------------------
+  function getDateInputs() {
+    const results = []
+    const inputs = document.querySelectorAll('input')
+    for (const input of inputs) {
+      const val = (input.value || '').trim()
+      if (/^\d{4}-\d{2}-\d{2}$/.test(val)) results.push(input)
+    }
+    return results
+  }
+
+  function setNativeValue(input, value) {
+    input.focus()
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set
+    setter.call(input, value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    const opts = { bubbles: true, cancelable: true, key: 'Enter', code: 'Enter' }
+    input.dispatchEvent(new KeyboardEvent('keydown', opts))
+    input.dispatchEvent(new KeyboardEvent('keyup', opts))
+    input.dispatchEvent(new Event('change', { bubbles: true }))
+  }
+
+  // 平台标签驱动 ------------------------------------------------------------------
+  const PLATFORM_LABELS = { dianping: '点评评价', meituan: '美团评价' }
+
+  function clickPlatformTab(platform) {
+    const target = findLeafByText(PLATFORM_LABELS[platform])
+    if (!target) {
+      addLog(`未找到「${PLATFORM_LABELS[platform]}」标签`, 'error')
+      return false
+    }
+    dispatchClick(target)
+    return true
+  }
+
+  // 等待任何新响应落进缓冲区（区分「有数据」与「确为空」）
+  function waitForAnyResponse(moduleId, sinceSeq, timeoutMs) {
+    return (async () => {
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline && !autoStopRequested) {
+        const list = nativeResponses[moduleId] || []
+        const hit = list.find(r => r.seq > sinceSeq)
+        if (hit) return hit
+        await sleep(200)
+      }
+      return null
+    })()
+  }
+
+  async function runAutomation() {
+    if (isAutoRunning || isExporting) {
+      addLog('已有任务在运行中，请勿重复启动', 'warn')
+      return
+    }
+    const module = MODULES.find(m => m.id === 'folded_reviews')
+    const startDate = document.getElementById('mt-auto-date-start').value
+    const endDate = document.getElementById('mt-auto-date-end').value
+    const platforms = []
+    if (document.getElementById('mt-auto-plat-dianping').checked) platforms.push('dianping')
+    if (document.getElementById('mt-auto-plat-meituan').checked) platforms.push('meituan')
+    const currentOnly = document.getElementById('mt-auto-current-only').checked
+    const maxPagesInput = parseInt(document.getElementById('mt-export-max-pages').value, 10) || 100
+
+    if (!startDate || !endDate) {
+      addLog('请先选择开始日期与结束日期', 'error')
+      return
+    }
+    if (platforms.length === 0) {
+      addLog('请至少勾选一个平台（点评/美团）', 'error')
+      return
+    }
+
+    // 1) 枚举门店
+    let stores = null
+    if (currentOnly) {
+      stores = [readCurrentShopName()].filter(Boolean)
+      if (stores.length === 0) {
+        addLog('无法读取当前门店名', 'error')
+        return
+      }
+    } else {
+      addLog('正在读取门店列表（打开门店弹窗）...')
+      stores = await enumerateStoreNames()
+      if (!stores || stores.length === 0) {
+        addLog('未能从门店弹窗读取到门店列表', 'error')
+        return
+      }
+      addLog(`共读取到 ${stores.length} 家门店：${stores.join('、')}`)
+    }
+
+    isAutoRunning = true
+    autoStopRequested = false
+    setAutoRunningState(true)
+    addLog(`自动批量导出开始：${stores.length} 家门店 × ${platforms.length} 个平台 × ${startDate}~${endDate}`, 'success')
+    addLog('提示：浏览器可能询问「是否允许下载多个文件」，请选择允许')
+
+    const total = stores.length * platforms.length
+    let done = 0
+    const summary = []
+
+    try {
+      for (const store of stores) {
+        if (autoStopRequested) break
+        for (const platform of platforms) {
+          if (autoStopRequested) break
+          done++
+          const tag = `【${done}/${total}】${store} × ${PLATFORM_LABELS[platform]}`
+          addLog(`${tag} 开始...`)
+
+          // 缓冲区清零，避免上一组合数据混入
+          nativeResponses[module.id] = []
+          const sinceSeq = nativeSeq
+
+          // 2) 选门店（确定后页面自动重新查询）
+          const storeOk = await selectStoreByName(store)
+          if (!storeOk) {
+            summary.push(`${store}×${PLATFORM_LABELS[platform]}：选店失败`)
+            continue
+          }
+          await waitForAnyResponse(module.id, sinceSeq, 8000)
+          await sleepWithStop(400)
+
+          // 3) 校正日期（若门店切换导致日期重置）
+          const dateInputs = getDateInputs()
+          if (
+            dateInputs.length >= 2 &&
+            (dateInputs[0].value !== startDate || dateInputs[1].value !== endDate)
+          ) {
+            setNativeValue(dateInputs[0], startDate)
+            await sleepWithStop(300)
+            setNativeValue(dateInputs[1], endDate)
+            await sleepWithStop(400)
+          }
+
+          // 4) 点平台标签触发查询（实测重复点击激活标签也会重新请求）
+          const sinceSeq2 = nativeSeq
+          if (!clickPlatformTab(platform)) {
+            summary.push(`${store}×${PLATFORM_LABELS[platform]}：切换平台失败`)
+            continue
+          }
+          const firstResp = await waitForAnyResponse(module.id, sinceSeq2, 12000)
+          if (!firstResp) {
+            addLog(`${tag} 查询无响应（超时），跳过`, 'warn')
+            summary.push(`${store}×${PLATFORM_LABELS[platform]}：查询超时`)
+            continue
+          }
+
+          // 5) 逐页收集并导出（0 条也记录摘要）
+          const items = await collectAllNativePages(module, maxPagesInput)
+          if (items.length > 0) {
+            exportToJson(items, module, `${store}_${PLATFORM_LABELS[platform]}_${startDate}_${endDate}`)
+          }
+          summary.push(`${store}×${PLATFORM_LABELS[platform]}：${items.length} 条`)
+          addLog(`${tag} 完成，取得 ${items.length} 条`, 'success')
+
+          await sleepWithStop(Math.floor(Math.random() * 800 + 800))
+        }
+      }
+
+      addLog(`自动批量导出结束（${autoStopRequested ? '手动停止' : '全部完成'}）。结果汇总：`, 'success')
+      for (const line of summary) addLog(`· ${line}`)
+    } catch (err) {
+      addLog(`自动批量导出异常中断: ${err.message}`, 'error')
+      console.error('[美团数据导出]', err)
+    } finally {
+      isAutoRunning = false
+      setAutoRunningState(false)
+    }
+  }
+
+  function setAutoRunningState(running) {
+    const autoBtn = document.getElementById('mt-auto-btn')
+    const stopBtn = document.getElementById('mt-auto-stop')
+    const exportBtn = document.getElementById('mt-export-btn')
+    if (autoBtn) {
+      autoBtn.disabled = running
+      autoBtn.textContent = running ? '自动批量导出运行中...' : '自动批量导出'
+    }
+    if (stopBtn) stopBtn.style.display = running ? 'block' : 'none'
+    if (exportBtn) exportBtn.disabled = running
+  }
+
+  // ----------------------------------------------------
+  // 7. UI 悬浮面板、最小化与本地状态恢复
   // ----------------------------------------------------
   function formatClock(date) {
     return date instanceof Date ? date.toTimeString().slice(0, 8) : ''
@@ -1147,6 +1471,73 @@
                     color: #94a3b8;
                     cursor: not-allowed;
                 }
+                .mt-section-title {
+                    font-size: 12px;
+                    font-weight: bold;
+                    color: #475569;
+                    border-top: 1px dashed #cbd5e1;
+                    padding-top: 8px;
+                    margin: 10px 0 8px;
+                }
+                .mt-checkboxes {
+                    display: flex;
+                    gap: 10px;
+                    font-size: 12px;
+                    color: #334155;
+                    align-items: center;
+                }
+                .mt-checkboxes label {
+                    display: flex;
+                    align-items: center;
+                    gap: 3px;
+                    cursor: pointer;
+                }
+                .mt-form-row input[type="checkbox"] {
+                    width: auto;
+                    margin: 0;
+                }
+                .mt-form-row input[type="date"] {
+                    width: 118px;
+                    text-align: left;
+                    padding: 3px 5px;
+                    border: 1px solid #cbd5e1;
+                    border-radius: 4px;
+                    font-size: 12px;
+                    outline: none;
+                }
+                #mt-auto-btn {
+                    width: 100%;
+                    background: #2563eb;
+                    color: #ffffff;
+                    border: none;
+                    border-radius: 4px;
+                    padding: 8px;
+                    font-weight: bold;
+                    font-size: 13px;
+                    cursor: pointer;
+                    margin-bottom: 6px;
+                    transition: background 0.2s;
+                }
+                #mt-auto-btn:hover {
+                    background: #1d4ed8;
+                }
+                #mt-auto-btn:disabled {
+                    background: #94a3b8;
+                    cursor: not-allowed;
+                }
+                #mt-auto-stop {
+                    width: 100%;
+                    background: #fee2e2;
+                    color: #b91c1c;
+                    border: 1px solid #fca5a5;
+                    border-radius: 4px;
+                    padding: 6px;
+                    font-weight: bold;
+                    font-size: 12px;
+                    cursor: pointer;
+                    margin-bottom: 10px;
+                    display: none;
+                }
                 #mt-export-btn {
                     width: 100%;
                     background: #ffc300;
@@ -1173,7 +1564,7 @@
                     color: #f8fafc;
                     border-radius: 4px;
                     padding: 8px;
-                    height: 120px;
+                    height: 160px;
                     overflow-y: auto;
                     font-family: Menlo, Monaco, Consolas, monospace;
                     font-size: 11px;
@@ -1251,6 +1642,28 @@
                     <input type="number" id="mt-export-page-size" min="10" max="100" value="20" />
                 </div>
                 <button id="mt-export-btn">开始抓取并导出 JSON</button>
+                <div class="mt-section-title">自动批量导出（门店 × 平台 × 日期）</div>
+                <div class="mt-form-row">
+                    <label>开始日期</label>
+                    <input type="date" id="mt-auto-date-start" />
+                </div>
+                <div class="mt-form-row">
+                    <label>结束日期</label>
+                    <input type="date" id="mt-auto-date-end" />
+                </div>
+                <div class="mt-form-row">
+                    <label>平台</label>
+                    <span class="mt-checkboxes">
+                        <label><input type="checkbox" id="mt-auto-plat-dianping" checked />点评</label>
+                        <label><input type="checkbox" id="mt-auto-plat-meituan" checked />美团</label>
+                    </span>
+                </div>
+                <div class="mt-form-row">
+                    <label>仅当前门店</label>
+                    <input type="checkbox" id="mt-auto-current-only" />
+                </div>
+                <button id="mt-auto-btn">自动批量导出</button>
+                <button id="mt-auto-stop">■ 停止批量任务</button>
                 <div id="mt-log-container"></div>
                 <div id="mt-clear-log">清空日志</div>
             </div>
@@ -1319,6 +1732,23 @@
     document.getElementById('mt-export-btn').addEventListener('click', startScraping)
     document.getElementById('mt-clear-log').addEventListener('click', () => {
       document.getElementById('mt-log-container').innerHTML = ''
+    })
+
+    // 自动批量导出控件：默认日期 = 本月 1 日 ~ 今天
+    const today = new Date()
+    const monthStart = new Date(today.getFullYear(), today.getMonth(), 1)
+    const fmt = d => {
+      const p = n => String(n).padStart(2, '0')
+      return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+    }
+    const dateStart = document.getElementById('mt-auto-date-start')
+    const dateEnd = document.getElementById('mt-auto-date-end')
+    dateStart.value = fmt(monthStart)
+    dateEnd.value = fmt(today)
+    document.getElementById('mt-auto-btn').addEventListener('click', runAutomation)
+    document.getElementById('mt-auto-stop').addEventListener('click', () => {
+      autoStopRequested = true
+      addLog('已请求停止批量任务，等待当前组合完成后退出...', 'warn')
     })
 
     // 导出目标切换：在已捕获参数的模块之间切换，互不影响
