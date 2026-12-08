@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         美团经营宝后台数据导出工具
 // @namespace    https://github.com/C542829/meituan-data-export
-// @version      1.2.3
+// @version      1.2.4
 // @description  配置驱动的经营宝后台数据导出框架：支持「重发请求」与「原生翻页响应拦截」两种抓取策略（响应拦截含 URL 匹配 + 内容嗅探双通道），支持 门店×平台×日期区间 一键自动批量导出；内置常规评价与折叠评论模块，新增导出列表仅需追加配置
 // @author       C542829
 // @homepageURL  https://github.com/C542829/meituan-data-export
@@ -1722,7 +1722,7 @@
             <div id="mt-panel-header">
                 <div style="display: flex; align-items: center; gap: 6px;">
                     <span class="mt-status-dot" id="mt-status-dot"></span>
-                    <span>美团数据导出器</span>
+                    <span>经营宝数据导出器</span>
                 </div>
                 <div style="display: flex; align-items: center;">
                     <span id="mt-status-text" style="font-size: 11px; color: #94a3b8;">等待请求...</span>
