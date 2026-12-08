@@ -124,3 +124,40 @@ fetch(
   }
 )
 ```
+
+## 门店列表接口（2026-12-08 新增）
+
+打开「选择适用门店」弹窗时由页面原生发起；`bizType=dp_review_management` 对应评价管理场景。
+
+### 请求
+
+```js
+fetch("https://e.dianping.com/gateway/merchant/general/shoplist?yodaReady=h5&csecplatform=4&csecversion=4.3.0&mtgsig=%7B%22a1%22%3A%221.2%22%2C%22a2%22%3A1796710874582%2C%22a3%22%3A%22xw28470v34225ux0y0v87zv11u8x307880u31w540vy979584zzxu5y7%22%2C%22a5%22%3A%2269BPcRYiJumzWB7H%2FjeiYW6Y6yRHcW1Xfk0t9htau8jVFD0hfwauHMchg%2FLZp4RIheiPvvUnCIK0dyAYy6TBnnGreeV%3D%22%2C%22a6%22%3A%22hs1.6t%2FpQw0eYMbOeSLObG%2BrAcKObIud2pW%2BdoXtmrxKAJLUsjNTdUe%2FwcGyavYyrdkhHq%2FFQYtOEpOrcP%2F5oz15lOiV8M%2BOYm%2BD4QmPGR57ilupA1ao2aj2Xt4W3PmS6qpHu%22%2C%22a8%22%3A%22ba38a22a3e434bd1472750d3bcd36ebd%22%2C%22a9%22%3A%224.3.0%2C9%2C63%22%2C%22a10%22%3A%22cc%22%2C%22x0%22%3A4%2C%22d1%22%3A%22d9a7339b8cca67e8a99f0a3d556d546d%22%7D", {
+  "headers": {
+    "accept": "application/json, text/plain, */*",
+    "accept-language": "zh-CN,zh;q=0.9",
+    "cache-control": "no-cache",
+    "content-type": "application/json",
+    "pragma": "no-cache"
+  },
+  "referrer": "https://e.dianping.com/app/merchant-platform/7dfe97aa7164460?iUrl=Ly9lLmRpYW5waW5nLmNvbS92Zy1wbGF0Zm9ybS1yZXZpZXdtYW5hZ2UvcmF0aW5nLW1hbmFnZW1lbnQvaW5kZXguaHRtbA",
+  "body": "{\"bizType\":\"dp_review_management\",\"device\":\"pc\",\"keyword\":\"\",\"pageNum\":1,\"pageSize\":50,\"cityId\":410100}",
+  "method": "POST",
+  "mode": "cors",
+  "credentials": "include"
+});
+```
+
+### 关键参数
+
+| 参数 | 值 | 说明 |
+|---|---|---|
+| bizType | `dp_review_management` | 评价管理场景的门店列表 |
+| device | `pc` | 固定值 |
+| keyword | `""` | 门店名/门店ID搜索关键字 |
+| pageNum / pageSize | `1` / `50` | 分页（当前 13 家门店单页足够） |
+| cityId | `410100` | 郑州市 |
+
+### 脚本使用方式
+
+脚本不直接重发该请求（受 mtgsig 反重放限制），而是**旁路拦截页面自身发起的响应**（打开门店弹窗时触发），从响应中提取门店名列表供自动批量导出使用；弹窗 DOM 文本读取仅作为兜底。

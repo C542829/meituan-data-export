@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         美团/大众点评商家后台数据导出工具
 // @namespace    https://github.com/C542829/meituan-data-export
-// @version      1.2.0
+// @version      1.2.1
 // @description  配置驱动的经营宝后台数据导出框架：支持「重发请求」与「原生翻页响应拦截」两种抓取策略（响应拦截含 URL 匹配 + 内容嗅探双通道），支持 门店×平台×日期区间 一键自动批量导出；内置常规评价与折叠评论模块，新增导出列表仅需追加配置
 // @author       C542829
 // @homepageURL  https://github.com/C542829/meituan-data-export
@@ -248,6 +248,49 @@
     return activeModuleId ? capturedContexts[activeModuleId] : null
   }
 
+  // 门店列表接口（/gateway/merchant/general/shoplist）响应旁路拦截：
+  // 打开「选择适用门店」弹窗时页面会原生发起，拦截响应提取权威门店名列表供自动批量导出使用
+  const capturedShopListNames = []
+
+  function matchShopListUrl(url) {
+    return !!url && String(url).includes('/gateway/merchant/general/shoplist')
+  }
+
+  // 从响应树中收集门店名（shopName / name 字段，以「店）」或「店」结尾）
+  function parseShopNamesFromResponse(json) {
+    const names = []
+    const seen = new Set()
+    const visit = node => {
+      if (!node || typeof node !== 'object') return
+      if (Array.isArray(node)) {
+        node.forEach(visit)
+        return
+      }
+      const name = node.shopName || node.shopNameStr || node.name
+      if (typeof name === 'string') {
+        const t = name.trim()
+        if ((t.endsWith('店）') || (t.endsWith('店') && t.includes('（'))) && !seen.has(t)) {
+          seen.add(t)
+          names.push(t)
+        }
+      }
+      for (const value of Object.values(node)) {
+        if (value && typeof value === 'object') visit(value)
+      }
+    }
+    visit(json)
+    return names
+  }
+
+  function recordShopListResponse(json) {
+    if (!json || typeof json !== 'object') return
+    const names = parseShopNamesFromResponse(json)
+    if (names.length === 0) return
+    capturedShopListNames.length = 0
+    capturedShopListNames.push(...names)
+    addLog(`[门店列表] 接口响应命中 ${names.length} 家门店`)
+  }
+
   function getActiveModule() {
     return MODULES.find(m => m.id === activeModuleId) || null
   }
@@ -286,6 +329,12 @@
         clone
           .json()
           .then(json => recordNativeResponse(nativeModule, url, json))
+          .catch(() => {})
+      } else if (matchShopListUrl(url) && response.ok) {
+        const clone = response.clone()
+        clone
+          .json()
+          .then(json => recordShopListResponse(json))
           .catch(() => {})
       } else if (response.ok) {
         const clone = response.clone()
@@ -343,6 +392,20 @@
             json = this.response
           }
           if (json) recordNativeResponse(nativeModule, this._reqUrl, json)
+        } catch (e) {
+          /* 旁路拦截失败不影响页面 */
+        }
+      })
+    } else if (matchShopListUrl(this._reqUrl)) {
+      this.addEventListener('load', () => {
+        try {
+          let json = null
+          if (this.responseType === '' || this.responseType === 'text') {
+            json = JSON.parse(this.responseText)
+          } else if (this.responseType === 'json' && this.response) {
+            json = this.response
+          }
+          if (json) recordShopListResponse(json)
         } catch (e) {
           /* 旁路拦截失败不影响页面 */
         }
@@ -1126,9 +1189,24 @@
   }
 
   async function enumerateStoreNames() {
+    // 优先使用页面自身 shoplist 接口响应（打开弹窗/页面预取时原生发起，已旁路拦截）
+    if (capturedShopListNames.length > 0) {
+      addLog(`门店列表来源：shoplist 接口响应（${capturedShopListNames.length} 家）`)
+      return capturedShopListNames.slice()
+    }
+    // 兜底：打开门店弹窗读取 DOM 文本（该动作同时会触发页面请求 shoplist，下次即有接口数据）
+    addLog('暂无 shoplist 接口数据，改为读取门店弹窗 DOM ...')
     const modal = await openShopModal()
     if (!modal) return null
-    const names = readStoreNamesFromModal(modal)
+    // 等待弹窗触发的 shoplist 响应落进缓冲区（最多 2s），随后优先采用
+    const deadline = Date.now() + 2000
+    while (Date.now() < deadline && capturedShopListNames.length === 0) await sleep(150)
+    const names = capturedShopListNames.length > 0 ? capturedShopListNames.slice() : readStoreNamesFromModal(modal)
+    if (capturedShopListNames.length > 0) {
+      addLog(`门店列表来源：shoplist 接口响应（${capturedShopListNames.length} 家）`)
+    } else {
+      addLog(`门店列表来源：门店弹窗 DOM（${names.length} 家）`)
+    }
     // 取消关闭弹窗，避免误改当前选择
     const cancelBtn = findLeafByText('取 消', modal) || findLeafByText('取消', modal)
     if (cancelBtn) dispatchClick(cancelBtn)
