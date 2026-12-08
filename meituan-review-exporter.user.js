@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         美团/大众点评商家后台评价导出工具
 // @namespace    https://github.com/C542829/meituan-data-export
-// @version      1.0.4
-// @description  自动捕获美团/大众点评后台评价接口参数，支持批量分页抓取并导出完整 JSON 数据，支持面板最小化与位置状态本地记忆
+// @version      1.0.5
+// @description  自动捕获美团/大众点评后台常规评价与折叠评价接口参数，支持批量分页抓取并导出完整 JSON 数据，支持面板最小化与位置状态本地记忆
 // @author       C542829
 // @homepageURL  https://github.com/C542829/meituan-data-export
 // @supportURL   https://github.com/C542829/meituan-data-export/issues
@@ -30,6 +30,7 @@
   // 存储捕获到的最新请求上下文
   const capturedContext = {
     ready: false,
+    type: 'normal', // 'normal' | 'folded'
     url: '',
     method: 'POST',
     headers: {},
@@ -41,16 +42,23 @@
   let isExporting = false
 
   // ----------------------------------------------------
-  // 1. 双通道请求拦截 (精准匹配评价接口)
+  // 1. 双通道请求拦截 (常规评价 + 折叠评价)
   // ----------------------------------------------------
-  function checkReviewApi(url) {
-    if (!url) return false
-    return url.includes('/gateway/merchant/review/list') || url.includes('/merchant/review/list')
+  function detectReviewApiType(url) {
+    if (!url) return null
+    if (url.includes('/pcbottomshopreview/listV2') || url.includes('/pcbottomshopreview/')) {
+      return 'folded'
+    }
+    if (url.includes('/gateway/merchant/review/list') || url.includes('/merchant/review/list')) {
+      return 'normal'
+    }
+    return null
   }
 
-  function recordContext(url, method, headers, body) {
+  function recordContext(type, url, method, headers, body) {
+    capturedContext.type = type
     capturedContext.url = url
-    capturedContext.method = (method || 'POST').toUpperCase()
+    capturedContext.method = (method || (type === 'folded' ? 'GET' : 'POST')).toUpperCase()
     capturedContext.headers = Object.assign({}, headers)
     capturedContext.updateTime = new Date()
     capturedContext.ready = true
@@ -68,8 +76,9 @@
       capturedContext.isJsonBody = typeof body === 'object' && body !== null
     }
 
-    updateUIStatus(true)
-    addLog(`已同步评价接口参数 (当前门店/时间/筛选条件已就绪)`)
+    const modeLabel = type === 'folded' ? '折叠评论' : '常规评价'
+    updateUIStatus(true, modeLabel)
+    addLog(`已同步【${modeLabel}】接口参数 (${capturedContext.method})`)
   }
 
   // 劫持 Fetch
@@ -81,7 +90,8 @@
     let headers = (config && config.headers) || (resource && resource.headers) || {}
     let body = config && config.body !== undefined ? config.body : null
 
-    if (checkReviewApi(url)) {
+    const apiType = detectReviewApiType(url)
+    if (apiType) {
       let plainHeaders = {}
       if (headers instanceof Headers) {
         headers.forEach((v, k) => {
@@ -90,7 +100,7 @@
       } else if (typeof headers === 'object') {
         plainHeaders = Object.assign({}, headers)
       }
-      recordContext(url, method, plainHeaders, body)
+      recordContext(apiType, url, method, plainHeaders, body)
     }
     return originalFetch.apply(this, args)
   }
@@ -114,26 +124,71 @@
   }
 
   XMLHttpRequest.prototype.send = function (body) {
-    if (checkReviewApi(this._reqUrl)) {
-      recordContext(this._reqUrl, this._reqMethod, this._reqHeaders, body)
+    const apiType = detectReviewApiType(this._reqUrl)
+    if (apiType) {
+      recordContext(apiType, this._reqUrl, this._reqMethod, this._reqHeaders, body)
     }
     return originalSend.apply(this, [body])
   }
 
   // ----------------------------------------------------
-  // 2. 导出与翻页核心逻辑 (基于 reviewDetails / totalSize)
+  // 2. 导出与翻页核心逻辑 (兼容常规 POST 与折叠 GET)
   // ----------------------------------------------------
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
   function extractReviewList(resJson) {
-    if (!resJson || !resJson.data) return []
-    if (Array.isArray(resJson.data.reviewDetails)) {
-      return resJson.data.reviewDetails
-    }
-    if (Array.isArray(resJson.data.list)) {
-      return resJson.data.list
+    if (!resJson) return []
+    const data = resJson.data !== undefined ? resJson.data : resJson
+
+    if (Array.isArray(data)) return data
+    if (data && typeof data === 'object') {
+      const candidateKeys = [
+        'reviewDetails',
+        'list',
+        'reviewList',
+        'records',
+        'items',
+        'bottomReviewList',
+        'foldReviewList',
+        'comments',
+        'reviews',
+      ]
+      for (const key of candidateKeys) {
+        if (Array.isArray(data[key])) return data[key]
+      }
+      if (data.page && Array.isArray(data.page.records)) return data.page.records
+      if (data.page && Array.isArray(data.page.list)) return data.page.list
     }
     return []
+  }
+
+  function extractTotalInfo(resJson, pageSize) {
+    const data = resJson && resJson.data && typeof resJson.data === 'object' ? resJson.data : resJson
+    if (!data || typeof data !== 'object') return { totalCount: null, totalPages: null }
+
+    let totalCount = null
+    const countKeys = ['totalSize', 'totalCount', 'total', 'recordCount', 'count']
+    for (const key of countKeys) {
+      if (typeof data[key] === 'number') {
+        totalCount = data[key]
+        break
+      }
+    }
+
+    let totalPages = null
+    const pageKeys = ['totalPage', 'totalPages', 'pageCount']
+    for (const key of pageKeys) {
+      if (typeof data[key] === 'number') {
+        totalPages = data[key]
+        break
+      }
+    }
+
+    if (totalPages === null && totalCount !== null && pageSize > 0) {
+      totalPages = Math.ceil(totalCount / pageSize)
+    }
+
+    return { totalCount, totalPages }
   }
 
   async function startScraping() {
@@ -149,10 +204,12 @@
 
     const maxPagesInput = parseInt(document.getElementById('mt-export-max-pages').value, 10) || 100
     const pageSize = parseInt(document.getElementById('mt-export-page-size').value, 10) || 20
+    const isFolded = capturedContext.type === 'folded'
+    const modeLabel = isFolded ? '折叠评论' : '常规评价'
 
     isExporting = true
     setExportBtnState(true)
-    addLog(`开始执行抓取...`)
+    addLog(`开始抓取【${modeLabel}】...`)
 
     const allReviews = []
     let currentPage = 1
@@ -162,8 +219,17 @@
       while (currentPage <= totalPages) {
         addLog(`正在抓取第 ${currentPage}/${totalPages} 页...`)
 
+        let reqUrl = capturedContext.url
         let reqBody = null
-        if (capturedContext.isJsonBody) {
+
+        if (capturedContext.method === 'GET') {
+          // 折叠评论接口为 GET，通过 URL Query 参数动态控制 pageNo / pageSize
+          const parsedUrl = new URL(reqUrl, window.location.origin)
+          parsedUrl.searchParams.set('pageNo', String(currentPage))
+          parsedUrl.searchParams.set('pageSize', String(pageSize))
+          reqUrl = parsedUrl.toString()
+        } else if (capturedContext.isJsonBody) {
+          // 常规评价接口为 POST JSON
           const payload = JSON.parse(JSON.stringify(capturedContext.body || {}))
           payload.pageNo = currentPage
           payload.pageSize = pageSize
@@ -172,12 +238,16 @@
           reqBody = capturedContext.body
         }
 
-        const response = await originalFetch(capturedContext.url, {
+        const fetchOptions = {
           method: capturedContext.method,
           headers: capturedContext.headers,
-          body: reqBody,
           credentials: 'include',
-        })
+        }
+        if (capturedContext.method !== 'GET' && reqBody !== null) {
+          fetchOptions.body = reqBody
+        }
+
+        const response = await originalFetch(reqUrl, fetchOptions)
 
         if (!response.ok) {
           throw new Error(`HTTP ${response.status} ${response.statusText}`)
@@ -185,25 +255,37 @@
 
         const resJson = await response.json()
 
-        if (resJson.code !== 200) {
-          addLog(`接口响应提示: ${resJson.msg || '未知'} (code: ${resJson.code})`, 'warn')
+        if (resJson.code !== undefined && resJson.code !== 200 && resJson.code !== 0) {
+          addLog(`接口响应提示: ${resJson.msg || resJson.message || '未知'} (code: ${resJson.code})`, 'warn')
         }
 
-        if (currentPage === 1 && resJson.data && typeof resJson.data.totalSize === 'number') {
-          const totalCount = resJson.data.totalSize
-          const calculatedPages = Math.ceil(totalCount / pageSize)
-          totalPages = Math.min(calculatedPages, maxPagesInput)
-          addLog(`系统共查询到 ${totalCount} 条评价，预计抓取 ${totalPages} 页`)
+        // 首次响应时动态修正总页数
+        if (currentPage === 1) {
+          const { totalCount, totalPages: calcPages } = extractTotalInfo(resJson, pageSize)
+          if (calcPages !== null) {
+            totalPages = Math.min(calcPages, maxPagesInput)
+            addLog(`系统共查询到 ${totalCount ?? '未知'} 条${modeLabel}，预计抓取 ${totalPages} 页`)
+          }
         }
 
         const pageList = extractReviewList(resJson)
-        addLog(`第 ${currentPage} 页获取成功，取得 ${pageList.length} 条评价`)
+
+        if (currentPage === 1 && pageList.length === 0) {
+          const debugKeys =
+            resJson && resJson.data ? Object.keys(resJson.data).join(', ') : Object.keys(resJson || {}).join(', ')
+          addLog(`第 1 页未解析到列表数据，响应字段: [${debugKeys}]`, 'warn')
+        } else {
+          addLog(`第 ${currentPage} 页获取成功，取得 ${pageList.length} 条数据`)
+        }
 
         if (pageList.length > 0) {
           allReviews.push(...pageList)
         }
 
-        if (pageList.length === 0 || currentPage >= totalPages) {
+        // 终止条件：无数据、已达总页数、或接口明确返回 hasMore === false
+        const innerData = (resJson && resJson.data) || resJson
+        const noMoreFlag = innerData && (innerData.hasMore === false || innerData.hasNext === false)
+        if (pageList.length === 0 || currentPage >= totalPages || noMoreFlag || pageList.length < pageSize) {
           break
         }
 
@@ -214,8 +296,8 @@
         currentPage++
       }
 
-      addLog(`抓取完成！共收集 ${allReviews.length} 条评价数据，正在下载...`, 'success')
-      exportToJson(allReviews)
+      addLog(`抓取完成！共收集 ${allReviews.length} 条${modeLabel}，正在下载...`, 'success')
+      exportToJson(allReviews, capturedContext.type)
     } catch (err) {
       addLog(`抓取过程中异常中断: ${err.message}`, 'error')
       console.error('[美团评价导出]', err)
@@ -225,13 +307,15 @@
     }
   }
 
-  function exportToJson(data) {
+  function exportToJson(data, type) {
     if (!data || data.length === 0) {
       addLog('暂无评价数据，跳过导出', 'warn')
       return
     }
 
+    const isFolded = type === 'folded'
     const meta = {
+      type: isFolded ? 'folded_reviews' : 'normal_reviews',
       exportTime: new Date().toLocaleString(),
       totalCount: data.length,
       records: data,
@@ -246,13 +330,14 @@
       .toISOString()
       .replace(/[-:T.]/g, '')
       .slice(0, 14)
+    const prefix = isFolded ? '美团折叠评价导出' : '美团评价导出'
     a.href = url
-    a.download = `美团评价导出_${timestamp}.json`
+    a.download = `${prefix}_${timestamp}.json`
     document.body.appendChild(a)
     a.click()
     document.body.removeChild(a)
     URL.revokeObjectURL(url)
-    addLog('JSON 文件已导出成功！', 'success')
+    addLog(`JSON 文件 (${prefix}) 已导出成功！`, 'success')
   }
 
   // ----------------------------------------------------
@@ -261,7 +346,6 @@
   function initUI() {
     if (document.getElementById('mt-review-exporter-panel')) return
 
-    // 1. 创建主面板
     const panel = document.createElement('div')
     panel.id = 'mt-review-exporter-panel'
     panel.innerHTML = `
@@ -323,6 +407,26 @@
                 #mt-panel-body {
                     padding: 12px 14px;
                     user-select: text;
+                }
+                .mt-mode-bar {
+                    display: flex;
+                    align-items: center;
+                    justify-content: space-between;
+                    background: #f1f5f9;
+                    padding: 5px 8px;
+                    border-radius: 4px;
+                    margin-bottom: 10px;
+                    font-size: 12px;
+                }
+                .mt-mode-tag {
+                    font-weight: bold;
+                    color: #475569;
+                }
+                .mt-mode-tag.folded {
+                    color: #d97706;
+                }
+                .mt-mode-tag.normal {
+                    color: #2563eb;
                 }
                 .mt-form-row {
                     display: flex;
@@ -392,7 +496,6 @@
                 }
                 #mt-clear-log:hover { color: #64748b; }
 
-                /* 最小化气泡样式 */
                 #mt-min-badge {
                     position: fixed;
                     top: 80px;
@@ -436,6 +539,10 @@
                 </div>
             </div>
             <div id="mt-panel-body">
+                <div class="mt-mode-bar">
+                    <span style="color: #64748b;">当前识别模式</span>
+                    <span id="mt-mode-tag" class="mt-mode-tag">未同步</span>
+                </div>
                 <div class="mt-form-row">
                     <label>最大抓取页数 (上限)</label>
                     <input type="number" id="mt-export-max-pages" min="1" max="1000" value="100" />
@@ -451,7 +558,6 @@
         `
     document.body.appendChild(panel)
 
-    // 2. 创建最小化悬浮球
     const minBadge = document.createElement('div')
     minBadge.id = 'mt-min-badge'
     minBadge.title = '点击展开评价导出面板（支持拖拽）'
@@ -461,16 +567,13 @@
         `
     document.body.appendChild(minBadge)
 
-    // 3. 读取本地存储，恢复面板与悬浮球的位置及显示状态
     restoreUIState(panel, minBadge)
 
-    // 4. 事件绑定：最小化与还原（自动写入 localStorage）
     document.getElementById('mt-minimize-btn').addEventListener('click', () => {
       const rect = panel.getBoundingClientRect()
       let bLeft = rect.left + rect.width - 50
       let bTop = rect.top
 
-      // 保持悬浮球在视口内
       bLeft = Math.max(10, Math.min(bLeft, window.innerWidth - 60))
       bTop = Math.max(10, Math.min(bTop, window.innerHeight - 60))
 
@@ -486,7 +589,7 @@
     })
 
     minBadge.addEventListener('click', () => {
-      if (minBadge._isDragging) return // 拖拽释放时不触发还原
+      if (minBadge._isDragging) return
 
       const savedPanelPos = getSavedPosition(STORAGE_KEY_PANEL_POS)
       let pLeft, pTop
@@ -514,20 +617,22 @@
       saveElementPosition(STORAGE_KEY_PANEL_POS, pLeft, pTop)
     })
 
-    // 绑定业务操作
     document.getElementById('mt-export-btn').addEventListener('click', startScraping)
     document.getElementById('mt-clear-log').addEventListener('click', () => {
       document.getElementById('mt-log-container').innerHTML = ''
     })
 
-    // 挂载拖拽并设置位置持久化 Key
     setupDraggable(panel, document.getElementById('mt-panel-header'), false, STORAGE_KEY_PANEL_POS)
     setupDraggable(minBadge, minBadge, true, STORAGE_KEY_BADGE_POS)
 
-    addLog('面板初始化完成。请在页面切换分页或点击查询以同步鉴权。')
+    // 若页面加载早期已捕获过请求，同步刷新 UI 状态
+    if (capturedContext.ready) {
+      updateUIStatus(true, capturedContext.type === 'folded' ? '折叠评论' : '常规评价')
+    }
+
+    addLog('面板初始化完成。支持【常规评价】与【折叠评论】自动识别。')
   }
 
-  // 状态与位置恢复工具函数
   function saveElementPosition(key, left, top) {
     try {
       localStorage.setItem(key, JSON.stringify({ left, top }))
@@ -548,7 +653,6 @@
     const panelPos = getSavedPosition(STORAGE_KEY_PANEL_POS)
     const badgePos = getSavedPosition(STORAGE_KEY_BADGE_POS)
 
-    // 恢复主面板坐标
     if (panelPos) {
       const left = Math.max(10, Math.min(panelPos.left, window.innerWidth - 330))
       const top = Math.max(10, Math.min(panelPos.top, window.innerHeight - 100))
@@ -557,7 +661,6 @@
       panel.style.right = 'auto'
     }
 
-    // 恢复悬浮球坐标
     if (badgePos) {
       const left = Math.max(10, Math.min(badgePos.left, window.innerWidth - 60))
       const top = Math.max(10, Math.min(badgePos.top, window.innerHeight - 60))
@@ -566,7 +669,6 @@
       minBadge.style.right = 'auto'
     }
 
-    // 恢复显隐形态
     if (isMinimized) {
       panel.style.display = 'none'
       minBadge.style.display = 'flex'
@@ -576,10 +678,11 @@
     }
   }
 
-  function updateUIStatus(isReady) {
+  function updateUIStatus(isReady, modeLabel = '') {
     const dot = document.getElementById('mt-status-dot')
     const minDot = document.getElementById('mt-min-status-dot')
     const text = document.getElementById('mt-status-text')
+    const modeTag = document.getElementById('mt-mode-tag')
 
     if (isReady) {
       dot?.classList.add('active')
@@ -588,12 +691,20 @@
         text.textContent = '已同步参数'
         text.style.color = '#16a34a'
       }
+      if (modeTag && modeLabel) {
+        modeTag.textContent = modeLabel
+        modeTag.className = `mt-mode-tag ${capturedContext.type}`
+      }
     } else {
       dot?.classList.remove('active')
       minDot?.classList.remove('active')
       if (text) {
         text.textContent = '等待请求...'
         text.style.color = '#94a3b8'
+      }
+      if (modeTag) {
+        modeTag.textContent = '未同步'
+        modeTag.className = 'mt-mode-tag'
       }
     }
   }
@@ -638,7 +749,6 @@
     )
   }
 
-  // 通用拖拽绑定函数 (带持久化保存)
   function setupDraggable(targetEl, handleEl, isBadge = false, storageKey = null) {
     let isDragging = false
     let hasMoved = false
