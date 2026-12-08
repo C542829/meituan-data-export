@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         美团/大众点评商家后台数据导出工具
 // @namespace    https://github.com/C542829/meituan-data-export
-// @version      1.2.1
+// @version      1.2.2
 // @description  配置驱动的经营宝后台数据导出框架：支持「重发请求」与「原生翻页响应拦截」两种抓取策略（响应拦截含 URL 匹配 + 内容嗅探双通道），支持 门店×平台×日期区间 一键自动批量导出；内置常规评价与折叠评论模块，新增导出列表仅需追加配置
 // @author       C542829
 // @homepageURL  https://github.com/C542829/meituan-data-export
@@ -1169,9 +1169,25 @@
     return names
   }
 
+  // 在门店弹窗中切到「全部」城市：页面会原生发起 cityId="0" 的 shoplist 请求（全区域门店），
+  // 脚本只需拦截该响应即可获得跨城市门店列表，无需重发任何请求
+  async function switchModalCityToAll(modal) {
+    const allCity = findLeafByText('全部', modal)
+    if (!allCity) {
+      addLog('门店弹窗中未找到「全部」城市选项，沿用当前城市列表', 'warn')
+      return false
+    }
+    dispatchClick(allCity)
+    // 等待页面以 cityId="0" 重新请求并刷新门店列表
+    await sleep(700)
+    return true
+  }
+
   async function selectStoreByName(storeName) {
     const modal = await openShopModal()
     if (!modal) return false
+    // 先切「全部」城市，保证跨城市门店在列表中可见可选
+    await switchModalCityToAll(modal)
     const target = findLeafByText(storeName, modal)
     if (!target) {
       addLog(`门店弹窗中未找到「${storeName}」选项`, 'error')
@@ -1191,19 +1207,28 @@
   async function enumerateStoreNames() {
     // 优先使用页面自身 shoplist 接口响应（打开弹窗/页面预取时原生发起，已旁路拦截）
     if (capturedShopListNames.length > 0) {
-      addLog(`门店列表来源：shoplist 接口响应（${capturedShopListNames.length} 家）`)
+      // 仍需打开弹窗切换「全部」城市，确保列表不限区域
+      const modal = await openShopModal()
+      if (modal) {
+        await switchModalCityToAll(modal)
+        const cancelBtn = findLeafByText('取 消', modal) || findLeafByText('取消', modal)
+        if (cancelBtn) dispatchClick(cancelBtn)
+        await sleep(300)
+      }
+      addLog(`门店列表来源：shoplist 接口响应（cityId=0 全部区域，${capturedShopListNames.length} 家）`)
       return capturedShopListNames.slice()
     }
     // 兜底：打开门店弹窗读取 DOM 文本（该动作同时会触发页面请求 shoplist，下次即有接口数据）
     addLog('暂无 shoplist 接口数据，改为读取门店弹窗 DOM ...')
     const modal = await openShopModal()
     if (!modal) return null
+    await switchModalCityToAll(modal)
     // 等待弹窗触发的 shoplist 响应落进缓冲区（最多 2s），随后优先采用
     const deadline = Date.now() + 2000
     while (Date.now() < deadline && capturedShopListNames.length === 0) await sleep(150)
     const names = capturedShopListNames.length > 0 ? capturedShopListNames.slice() : readStoreNamesFromModal(modal)
     if (capturedShopListNames.length > 0) {
-      addLog(`门店列表来源：shoplist 接口响应（${capturedShopListNames.length} 家）`)
+      addLog(`门店列表来源：shoplist 接口响应（cityId=0 全部区域，${capturedShopListNames.length} 家）`)
     } else {
       addLog(`门店列表来源：门店弹窗 DOM（${names.length} 家）`)
     }
