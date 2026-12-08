@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         美团/大众点评商家后台评价导出工具
+// @name         美团/大众点评商家后台数据导出工具
 // @namespace    https://github.com/C542829/meituan-data-export
-// @version      1.0.5
-// @description  自动捕获美团/大众点评后台常规评价与折叠评价接口参数，支持批量分页抓取并导出完整 JSON 数据，支持面板最小化与位置状态本地记忆
+// @version      1.1.1
+// @description  配置驱动的经营宝后台数据导出框架：支持「重发请求」与「原生翻页响应拦截」两种抓取策略，自动分页收集并导出 JSON；内置常规评价与折叠评论模块，新增导出列表仅需追加配置
 // @author       C542829
 // @homepageURL  https://github.com/C542829/meituan-data-export
 // @supportURL   https://github.com/C542829/meituan-data-export/issues
@@ -17,68 +17,172 @@
 ;(function () {
   'use strict'
 
-  // 仅在承载具体评价业务的子 iframe 中运行，避免外层壳重复渲染面板
+  // 仅在承载具体业务页面的子 iframe 中运行，避免外层壳重复渲染面板
   if (window.top === window.self && location.pathname.includes('/app/merchant-platform/')) {
     return
   }
+
+  // ----------------------------------------------------
+  // 0. 模块配置中心：新增导出列表只需在此追加一个模块对象
+  //    id           模块唯一标识（上下文记录与查找用）
+  //    label        面板显示的模式名称
+  //    strategy     抓取策略：
+  //                   'replay' = 重发请求（捕获请求上下文后改写分页参数重发，适用于无反重放校验的接口）
+  //                   'native' = 原生翻页（拦截页面自身请求的响应数据 + 驱动页面分页条翻页，
+  //                               适用于 mtgsig/csec 反重放签名的接口，任何重发都会被拒）
+  //    urlPatterns  请求 URL 命中特征（包含匹配，先注册先命中；用于模式识别与 replay 捕获）
+  //    responseUrlPatterns  响应拦截精确匹配特征（native 策略用；缺省回落到 urlPatterns）
+  //    pageParam / sizeParam  分页参数名兜底值（replay 策略用，优先自动识别捕获请求中的实际参数名）
+  //    listKeys     响应中列表数组的字段候选（优先于通用候选）
+  //    exportPrefix 导出文件名前缀
+  //    jsonType     导出 JSON 元数据的 type 标识
+  // ----------------------------------------------------
+  const MODULES = [
+    {
+      id: 'normal_reviews',
+      label: '常规评价',
+      strategy: 'replay',
+      urlPatterns: ['/gateway/merchant/review/list', '/merchant/review/list'],
+      pageParam: 'pageNo',
+      sizeParam: 'pageSize',
+      listKeys: ['reviewDetails', 'reviewList'],
+      exportPrefix: '美团评价导出',
+      jsonType: 'normal_reviews',
+    },
+    {
+      id: 'folded_reviews',
+      label: '折叠评论',
+      strategy: 'native',
+      urlPatterns: ['/pcbottomshopreview/'],
+      responseUrlPatterns: ['/pcbottomshopreview/listV2'],
+      pageParam: 'pageNo',
+      sizeParam: 'pageSize',
+      listKeys: ['bottomReviewList', 'foldReviewList'],
+      exportPrefix: '美团折叠评价导出',
+      jsonType: 'folded_reviews',
+    },
+  ]
+
+  // 通用兜底候选：模块配置的 listKeys 未命中时依次尝试
+  const GENERIC_LIST_KEYS = ['list', 'records', 'items', 'comments', 'reviews']
+
+  // 分页参数名的常见变体（replay 策略自动识别用，顺序即优先级）
+  const PAGE_PARAM_CANDIDATES = ['pageNo', 'pageNum', 'page', 'pageIndex', 'currentPage']
+  const SIZE_PARAM_CANDIDATES = ['pageSize', 'limit', 'size', 'perPage', 'rows']
 
   // 本地存储 Key
   const STORAGE_KEY_MINIMIZED = 'mt_exporter_is_minimized'
   const STORAGE_KEY_PANEL_POS = 'mt_exporter_panel_pos'
   const STORAGE_KEY_BADGE_POS = 'mt_exporter_badge_pos'
 
-  // 存储捕获到的最新请求上下文
-  const capturedContext = {
-    ready: false,
-    type: 'normal', // 'normal' | 'folded'
-    url: '',
-    method: 'POST',
-    headers: {},
-    body: null,
-    isJsonBody: true,
-    updateTime: null,
-  }
+  // 按模块记忆已捕获的请求上下文（replay 策略用；同一页面捕获多个接口时互不覆盖）
+  const capturedContexts = {} // moduleId -> context
+  let activeModuleId = null // 面板当前选中的模块（默认 = 最新捕获）
+
+  // 原生翻页策略的响应缓冲区（moduleId -> 按时间倒序的响应记录，最新在前）
+  const nativeResponses = {} // moduleId -> [{seq, url, pageNo, pageSize, json, time}]
+  let nativeSeq = 0
 
   let isExporting = false
 
   // ----------------------------------------------------
-  // 1. 双通道请求拦截 (常规评价 + 折叠评价)
+  // 1. 请求拦截：按 MODULES 配置自动识别列表接口
   // ----------------------------------------------------
-  function detectReviewApiType(url) {
+  function matchModule(url) {
     if (!url) return null
-    if (url.includes('/pcbottomshopreview/listV2') || url.includes('/pcbottomshopreview/')) {
-      return 'folded'
-    }
-    if (url.includes('/gateway/merchant/review/list') || url.includes('/merchant/review/list')) {
-      return 'normal'
+    const lower = String(url).toLowerCase()
+    for (const mod of MODULES) {
+      if (mod.urlPatterns.some(pattern => lower.includes(pattern.toLowerCase()))) {
+        return mod
+      }
     }
     return null
   }
 
-  function recordContext(type, url, method, headers, body) {
-    capturedContext.type = type
-    capturedContext.url = url
-    capturedContext.method = (method || (type === 'folded' ? 'GET' : 'POST')).toUpperCase()
-    capturedContext.headers = Object.assign({}, headers)
-    capturedContext.updateTime = new Date()
-    capturedContext.ready = true
-
-    if (typeof body === 'string') {
-      try {
-        capturedContext.body = JSON.parse(body)
-        capturedContext.isJsonBody = true
-      } catch (e) {
-        capturedContext.body = body
-        capturedContext.isJsonBody = false
+  // 仅拦截 native 策略模块的响应（replay 模块重发时复用自己捕获的上下文，无需响应）
+  function matchNativeModule(url) {
+    if (!url) return null
+    const lower = String(url).toLowerCase()
+    for (const mod of MODULES) {
+      if (mod.strategy !== 'native') continue
+      const patterns = mod.responseUrlPatterns || mod.urlPatterns
+      if (patterns.some(pattern => lower.includes(pattern.toLowerCase()))) {
+        return mod
       }
-    } else {
-      capturedContext.body = body
-      capturedContext.isJsonBody = typeof body === 'object' && body !== null
     }
+    return null
+  }
 
-    const modeLabel = type === 'folded' ? '折叠评论' : '常规评价'
-    updateUIStatus(true, modeLabel)
-    addLog(`已同步【${modeLabel}】接口参数 (${capturedContext.method})`)
+  function classifyBody(rawBody) {
+    if (rawBody === null || rawBody === undefined || rawBody === '') return 'none'
+    if (typeof rawBody === 'string') {
+      const trimmed = rawBody.trim()
+      if (!trimmed) return 'none'
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        try {
+          JSON.parse(trimmed)
+          return 'json'
+        } catch (e) {
+          return 'text'
+        }
+      }
+      return 'form'
+    }
+    if (typeof FormData !== 'undefined' && rawBody instanceof FormData) return 'formData'
+    if (typeof URLSearchParams !== 'undefined' && rawBody instanceof URLSearchParams) return 'form'
+    if (typeof rawBody === 'object') return 'json'
+    return 'text'
+  }
+
+  function recordContext(module, url, method, headers, body) {
+    capturedContexts[module.id] = {
+      url,
+      method: (method || 'GET').toUpperCase(),
+      headers: Object.assign({}, headers),
+      body,
+      bodyKind: classifyBody(body),
+      updateTime: new Date(),
+    }
+    if (module.strategy !== 'native') {
+      // native 模块的「就绪」状态由响应拦截驱动，避免请求一闪就把状态置绿误导用户
+      activeModuleId = module.id
+      syncModuleSelect()
+      updateUIStatus(true, module.label)
+    } else {
+      syncModuleSelect()
+    }
+    addLog(`已同步【${module.label}】接口参数 (${capturedContexts[module.id].method})`)
+  }
+
+  function recordNativeResponse(module, url, json) {
+    if (!json || typeof json !== 'object') return
+    let pageNo = 1
+    let pageSize = null
+    try {
+      const sp = new URL(url, window.location.origin).searchParams
+      pageNo = parseInt(sp.get('pageNo') || sp.get('pageNum') || sp.get('page'), 10) || 1
+      pageSize = parseInt(sp.get('pageSize') || sp.get('limit') || sp.get('size'), 10) || null
+    } catch (e) {
+      /* 保留默认 pageNo=1 */
+    }
+    const list = (nativeResponses[module.id] = nativeResponses[module.id] || [])
+    list.unshift({ seq: ++nativeSeq, url, pageNo, pageSize, json, time: new Date() })
+    if (list.length > 30) list.length = 30
+
+    if (!activeModuleId || activeModuleId === module.id) {
+      activeModuleId = module.id
+      syncModuleSelect()
+      updateUIStatus(true, module.label)
+    }
+    addLog(`已拦截【${module.label}】第 ${pageNo} 页响应`)
+  }
+
+  function getActiveContext() {
+    return activeModuleId ? capturedContexts[activeModuleId] : null
+  }
+
+  function getActiveModule() {
+    return MODULES.find(m => m.id === activeModuleId) || null
   }
 
   // 劫持 Fetch
@@ -90,8 +194,8 @@
     let headers = (config && config.headers) || (resource && resource.headers) || {}
     let body = config && config.body !== undefined ? config.body : null
 
-    const apiType = detectReviewApiType(url)
-    if (apiType) {
+    const apiModule = matchModule(url)
+    if (apiModule) {
       let plainHeaders = {}
       if (headers instanceof Headers) {
         headers.forEach((v, k) => {
@@ -100,9 +204,26 @@
       } else if (typeof headers === 'object') {
         plainHeaders = Object.assign({}, headers)
       }
-      recordContext(apiType, url, method, plainHeaders, body)
+      recordContext(apiModule, url, method, plainHeaders, body)
     }
-    return originalFetch.apply(this, args)
+
+    const response = await originalFetch.apply(this, args)
+
+    // native 策略：旁路克隆响应，收集页面自身请求返回的数据
+    try {
+      const nativeModule = matchNativeModule(url)
+      if (nativeModule && response.ok) {
+        const clone = response.clone()
+        clone
+          .json()
+          .then(json => recordNativeResponse(nativeModule, url, json))
+          .catch(() => {})
+      }
+    } catch (e) {
+      /* 旁路拦截失败不影响页面 */
+    }
+
+    return response
   }
 
   // 劫持 XHR
@@ -124,35 +245,43 @@
   }
 
   XMLHttpRequest.prototype.send = function (body) {
-    const apiType = detectReviewApiType(this._reqUrl)
-    if (apiType) {
-      recordContext(apiType, this._reqUrl, this._reqMethod, this._reqHeaders, body)
+    const apiModule = matchModule(this._reqUrl)
+    if (apiModule) {
+      recordContext(apiModule, this._reqUrl, this._reqMethod, this._reqHeaders || {}, body)
+    }
+    const nativeModule = matchNativeModule(this._reqUrl)
+    if (nativeModule) {
+      this.addEventListener('load', () => {
+        try {
+          if (this.responseType === '' || this.responseType === 'text') {
+            recordNativeResponse(nativeModule, this._reqUrl, JSON.parse(this.responseText))
+          } else if (this.responseType === 'json' && this.response) {
+            recordNativeResponse(nativeModule, this._reqUrl, this.response)
+          }
+        } catch (e) {
+          /* 旁路拦截失败不影响页面 */
+        }
+      })
     }
     return originalSend.apply(this, [body])
   }
 
   // ----------------------------------------------------
-  // 2. 导出与翻页核心逻辑 (兼容常规 POST 与折叠 GET)
+  // 2. 数据解析（两种策略共用）
   // ----------------------------------------------------
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
-  function extractReviewList(resJson) {
+  function hasOwn(obj, key) {
+    return Object.prototype.hasOwnProperty.call(obj, key)
+  }
+
+  function extractListData(resJson, module) {
     if (!resJson) return []
     const data = resJson.data !== undefined ? resJson.data : resJson
 
     if (Array.isArray(data)) return data
     if (data && typeof data === 'object') {
-      const candidateKeys = [
-        'reviewDetails',
-        'list',
-        'reviewList',
-        'records',
-        'items',
-        'bottomReviewList',
-        'foldReviewList',
-        'comments',
-        'reviews',
-      ]
+      const candidateKeys = [...((module && module.listKeys) || []), ...GENERIC_LIST_KEYS]
       for (const key of candidateKeys) {
         if (Array.isArray(data[key])) return data[key]
       }
@@ -191,27 +320,84 @@
     return { totalCount, totalPages }
   }
 
-  async function startScraping() {
-    if (!capturedContext.ready) {
-      addLog('未捕获到评价请求，请在页面上切换一次分页或点击查询！', 'error')
-      return
+  function describeResponseKeys(resJson) {
+    if (resJson && resJson.data && typeof resJson.data === 'object' && !Array.isArray(resJson.data)) {
+      return Object.keys(resJson.data).join(', ')
+    }
+    return Object.keys(resJson || {}).join(', ')
+  }
+
+  // ----------------------------------------------------
+  // 3. 策略一：重发请求（replay）—— 改写分页参数后重发捕获的请求
+  // ----------------------------------------------------
+  function applyPagedParams(container, page, size, module) {
+    const pageKey = PAGE_PARAM_CANDIDATES.find(k => container.has(k)) || module.pageParam
+    const sizeKey = SIZE_PARAM_CANDIDATES.find(k => container.has(k)) || module.sizeParam
+    container.set(pageKey, String(page))
+    container.set(sizeKey, String(size))
+  }
+
+  function buildPagedUrl(rawUrl, page, size, module) {
+    const parsed = new URL(rawUrl, window.location.origin)
+    applyPagedParams(parsed.searchParams, page, size, module)
+    return parsed.toString()
+  }
+
+  // 在 POST JSON 载荷（顶层或一层嵌套对象）中定位分页参数所在对象
+  function locatePagingObject(payload) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload || {}
+    if (PAGE_PARAM_CANDIDATES.some(k => hasOwn(payload, k))) return payload
+    for (const value of Object.values(payload)) {
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        if (PAGE_PARAM_CANDIDATES.some(k => hasOwn(value, k))) return value
+      }
+    }
+    return payload
+  }
+
+  function buildPagedJson(rawBody, page, size, module) {
+    const payload =
+      typeof rawBody === 'string' ? JSON.parse(rawBody) : JSON.parse(JSON.stringify(rawBody || {}))
+    const target = locatePagingObject(payload)
+    const pageKey = PAGE_PARAM_CANDIDATES.find(k => hasOwn(target, k)) || module.pageParam
+    const sizeKey = SIZE_PARAM_CANDIDATES.find(k => hasOwn(target, k)) || module.sizeParam
+    target[pageKey] = page
+    target[sizeKey] = size
+    return JSON.stringify(payload)
+  }
+
+  // 依据捕获上下文的请求载体（GET Query / POST JSON / 表单 / FormData）构造分页请求
+  function buildPagedRequest(context, page, size, module) {
+    if (context.method === 'GET') {
+      return { url: buildPagedUrl(context.url, page, size, module), body: undefined }
     }
 
-    if (isExporting) {
-      addLog('抓取任务正在进行中，请勿重复点击', 'warn')
-      return
+    switch (context.bodyKind) {
+      case 'json':
+        return { url: context.url, body: buildPagedJson(context.body, page, size, module) }
+      case 'form': {
+        const sp = new URLSearchParams(typeof context.body === 'string' ? context.body : undefined)
+        applyPagedParams(sp, page, size, module)
+        return { url: context.url, body: sp.toString() }
+      }
+      case 'formData': {
+        const fd = new FormData()
+        for (const [key, value] of context.body.entries()) fd.append(key, value)
+        applyPagedParams(fd, page, size, module)
+        return { url: context.url, body: fd }
+      }
+      default:
+        // POST 且 body 为空/纯文本：退化为改写 URL Query 参数（与 GET 同策略），原 body 原样保留
+        return {
+          url: buildPagedUrl(context.url, page, size, module),
+          body: context.bodyKind === 'text' ? context.body : undefined,
+        }
     }
+  }
 
-    const maxPagesInput = parseInt(document.getElementById('mt-export-max-pages').value, 10) || 100
-    const pageSize = parseInt(document.getElementById('mt-export-page-size').value, 10) || 20
-    const isFolded = capturedContext.type === 'folded'
-    const modeLabel = isFolded ? '折叠评论' : '常规评价'
-
-    isExporting = true
-    setExportBtnState(true)
-    addLog(`开始抓取【${modeLabel}】...`)
-
-    const allReviews = []
+  async function runReplayScraping(module, context, maxPagesInput, pageSize) {
+    const modeLabel = module.label
+    const allItems = []
     let currentPage = 1
     let totalPages = maxPagesInput
 
@@ -219,35 +405,18 @@
       while (currentPage <= totalPages) {
         addLog(`正在抓取第 ${currentPage}/${totalPages} 页...`)
 
-        let reqUrl = capturedContext.url
-        let reqBody = null
-
-        if (capturedContext.method === 'GET') {
-          // 折叠评论接口为 GET，通过 URL Query 参数动态控制 pageNo / pageSize
-          const parsedUrl = new URL(reqUrl, window.location.origin)
-          parsedUrl.searchParams.set('pageNo', String(currentPage))
-          parsedUrl.searchParams.set('pageSize', String(pageSize))
-          reqUrl = parsedUrl.toString()
-        } else if (capturedContext.isJsonBody) {
-          // 常规评价接口为 POST JSON
-          const payload = JSON.parse(JSON.stringify(capturedContext.body || {}))
-          payload.pageNo = currentPage
-          payload.pageSize = pageSize
-          reqBody = JSON.stringify(payload)
-        } else {
-          reqBody = capturedContext.body
-        }
+        const req = buildPagedRequest(context, currentPage, pageSize, module)
 
         const fetchOptions = {
-          method: capturedContext.method,
-          headers: capturedContext.headers,
+          method: context.method,
+          headers: context.headers,
           credentials: 'include',
         }
-        if (capturedContext.method !== 'GET' && reqBody !== null) {
-          fetchOptions.body = reqBody
+        if (context.method !== 'GET' && req.body !== undefined) {
+          fetchOptions.body = req.body
         }
 
-        const response = await originalFetch(reqUrl, fetchOptions)
+        const response = await originalFetch(req.url, fetchOptions)
 
         if (!response.ok) {
           throw new Error(`HTTP ${response.status} ${response.statusText}`)
@@ -268,18 +437,16 @@
           }
         }
 
-        const pageList = extractReviewList(resJson)
+        const pageList = extractListData(resJson, module)
 
         if (currentPage === 1 && pageList.length === 0) {
-          const debugKeys =
-            resJson && resJson.data ? Object.keys(resJson.data).join(', ') : Object.keys(resJson || {}).join(', ')
-          addLog(`第 1 页未解析到列表数据，响应字段: [${debugKeys}]`, 'warn')
+          addLog(`第 1 页未解析到列表数据，响应字段: [${describeResponseKeys(resJson)}]`, 'warn')
         } else {
           addLog(`第 ${currentPage} 页获取成功，取得 ${pageList.length} 条数据`)
         }
 
         if (pageList.length > 0) {
-          allReviews.push(...pageList)
+          allItems.push(...pageList)
         }
 
         // 终止条件：无数据、已达总页数、或接口明确返回 hasMore === false
@@ -296,26 +463,303 @@
         currentPage++
       }
 
-      addLog(`抓取完成！共收集 ${allReviews.length} 条${modeLabel}，正在下载...`, 'success')
-      exportToJson(allReviews, capturedContext.type)
+      addLog(`抓取完成！共收集 ${allItems.length} 条${modeLabel}数据，正在下载...`, 'success')
+      exportToJson(allItems, module)
     } catch (err) {
       addLog(`抓取过程中异常中断: ${err.message}`, 'error')
-      console.error('[美团评价导出]', err)
+      console.error('[美团数据导出]', err)
+    }
+  }
+
+  // ----------------------------------------------------
+  // 4. 策略二：原生翻页（native）—— 拦截页面自身请求的响应 + 驱动页面分页条
+  //    适用反重放接口：脚本绝不重发请求，翻页全部由页面原生完成
+  // ----------------------------------------------------
+  function dispatchClick(el) {
+    const opts = { bubbles: true, cancelable: true, view: window }
+    try {
+      if (typeof PointerEvent === 'function') {
+        el.dispatchEvent(new PointerEvent('pointerdown', opts))
+      }
+      el.dispatchEvent(new MouseEvent('mousedown', opts))
+      if (typeof PointerEvent === 'function') {
+        el.dispatchEvent(new PointerEvent('pointerup', opts))
+      }
+      el.dispatchEvent(new MouseEvent('mouseup', opts))
+      el.click()
+    } catch (e) {
+      el.click()
+    }
+  }
+
+  // 收集页面上「文本为纯数字的可见叶子元素」（页码条数字的候选）
+  function collectNumericLeafElements() {
+    const results = []
+    const nodes = document.querySelectorAll('button, li, a, span, em, b, i, p, div')
+    for (const el of nodes) {
+      const text = (el.textContent || '').trim()
+      if (!/^\d{1,4}$/.test(text)) continue
+      // 叶子判断：直接子元素中不再有纯数字文本（避免取到容器）
+      let hasNumericChild = false
+      for (const child of el.children) {
+        if (/^\d{1,4}$/.test((child.textContent || '').trim())) {
+          hasNumericChild = true
+          break
+        }
+      }
+      if (hasNumericChild) continue
+      const rect = el.getBoundingClientRect()
+      if (rect.width === 0 || rect.height === 0) continue
+      results.push(el)
+    }
+    return results
+  }
+
+  // 定位分页条：从数字元素向上找共同容器（覆盖 ≥2 个数字、且优先含「前往/›」者）
+  function findPagerContext() {
+    const numericEls = collectNumericLeafElements()
+    if (numericEls.length < 2) return null
+
+    const ancestorSets = new Map()
+    for (const el of numericEls) {
+      let node = el.parentElement
+      for (let level = 0; node && level < 6; level++, node = node.parentElement) {
+        const set = ancestorSets.get(node)
+        if (set) {
+          set.add(el)
+        } else {
+          ancestorSets.set(node, new Set([el]))
+        }
+      }
+    }
+
+    let best = null
+    let bestScore = 0
+    for (const [ancestor, set] of ancestorSets) {
+      if (set.size < 2) continue
+      const text = ancestor.textContent || ''
+      let score = set.size * 10
+      if (text.includes('前往')) score += 5
+      if (text.includes('›') || text.includes('>') || text.includes('下一页')) score += 3
+      if (score > bestScore) {
+        bestScore = score
+        best = ancestor
+      }
+    }
+    if (!best) return null
+
+    const numbers = new Map()
+    for (const el of numericEls) {
+      if (best.contains(el)) {
+        numbers.set(parseInt((el.textContent || '').trim(), 10), el)
+      }
+    }
+
+    let nextEl = null
+    let prevEl = null
+    for (const el of best.querySelectorAll('*')) {
+      if (el.children.length > 0) continue
+      const t = (el.textContent || '').trim()
+      if (!nextEl && (t === '›' || t === '>' || t === '下一页')) nextEl = el
+      if (!prevEl && (t === '‹' || t === '<' || t === '上一页')) prevEl = el
+    }
+    const gotoInput = best.querySelector('input[type=number]')
+
+    return { scope: best, numbers, nextEl, prevEl, gotoInput }
+  }
+
+  function jumpViaGotoInput(input, pageNo) {
+    try {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set
+      setter.call(input, String(pageNo))
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      const opts = { bubbles: true, cancelable: true, key: 'Enter', code: 'Enter' }
+      input.dispatchEvent(new KeyboardEvent('keydown', opts))
+      input.dispatchEvent(new KeyboardEvent('keyup', opts))
+      return true
+    } catch (e) {
+      return false
+    }
+  }
+
+  // 驱动翻页到指定页码：页码数字按钮 → 前往输入框 → 下一页按钮（顺序降级）
+  function turnToPage(pager, pageNo, expectSequential) {
+    const target = pager.numbers.get(pageNo)
+    if (target) {
+      addLog(`点击页码按钮 ${pageNo} ...`)
+      dispatchClick(target)
+      return true
+    }
+    if (pager.gotoInput) {
+      addLog(`未找到页码按钮 ${pageNo}，尝试「前往」输入框跳页...`)
+      if (jumpViaGotoInput(pager.gotoInput, pageNo)) return true
+    }
+    if (pager.nextEl && expectSequential) {
+      addLog(`未找到页码按钮 ${pageNo}，点击「下一页」控件...`)
+      dispatchClick(pager.nextEl)
+      return true
+    }
+    addLog(
+      `无法定位页码 ${pageNo} 的翻页控件（识别到页码按钮: ${
+        [...pager.numbers.keys()].sort((a, b) => a - b).join(', ') || '无'
+      }）`,
+      'warn'
+    )
+    return false
+  }
+
+  function waitForNativeResponse(moduleId, pageNo, sinceSeq, timeoutMs) {
+    return (async () => {
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
+        const list = nativeResponses[moduleId] || []
+        const hit = list.find(r => r.pageNo === pageNo && r.seq > sinceSeq)
+        if (hit) return hit
+        await sleep(200)
+      }
+      return null
+    })()
+  }
+
+  async function runNativeScraping(module, maxPagesInput) {
+    const buffer = () => nativeResponses[module.id] || []
+
+    if (buffer().length === 0) {
+      addLog('尚未拦截到列表响应，请先确认列表页已加载出数据（首次加载会自动拦截）', 'error')
+      return
+    }
+
+    addLog('原生翻页模式：脚本将驱动页面分页条自动翻页，抓取期间请勿手动操作页面...')
+
+    try {
+      // 1) 确保缓冲区里有第 1 页的响应（没有则点击页码 1 触发）
+      let sinceSeq = nativeSeq
+      if (!buffer().some(r => r.pageNo === 1)) {
+        const pager0 = findPagerContext()
+        if (!pager0 || !turnToPage(pager0, 1, false)) {
+          addLog('缓冲区中没有第 1 页响应，且无法驱动翻页，请回到第 1 页后重试', 'error')
+          return
+        }
+        const hit = await waitForNativeResponse(module.id, 1, sinceSeq, 10000)
+        if (!hit) {
+          addLog('点击页码 1 后未拦截到新响应（页面可能未变化），请手动回到第 1 页后重试', 'error')
+          return
+        }
+      }
+
+      // 2) 计算总页数：优先响应内的 total 字段，兜底用分页条上的最大页码
+      const firstResp = buffer().find(r => r.pageNo === 1)
+      const respPageSize = firstResp.pageSize || 10
+      const { totalCount, totalPages: calcPages } = extractTotalInfo(firstResp.json, respPageSize)
+      let totalPages = calcPages
+      if (totalPages === null) {
+        const pager = findPagerContext()
+        if (pager && pager.numbers.size > 0) {
+          totalPages = Math.max(...pager.numbers.keys())
+          addLog(`响应中未识别总页数，按分页条估算共 ${totalPages} 页`)
+        }
+      }
+      if (totalPages === null) totalPages = 1
+      totalPages = Math.max(1, Math.min(totalPages, maxPagesInput))
+      if (totalCount !== null) {
+        addLog(`系统共查询到 ${totalCount} 条${module.label}，预计抓取 ${totalPages} 页`)
+      } else {
+        addLog(`预计抓取 ${totalPages} 页`)
+      }
+
+      // 3) 逐页收集：缓冲区已有该页响应则直接取，否则驱动翻页并等待新响应
+      const collected = new Map() // pageNo -> items
+      let lastRequestedPage = 0
+      for (let p = 1; p <= totalPages; p++) {
+        let entry = buffer().find(r => r.pageNo === p)
+        if (!entry) {
+          sinceSeq = nativeSeq
+          const pager = findPagerContext()
+          if (!pager || !turnToPage(pager, p, p === lastRequestedPage + 1)) {
+            addLog(`第 ${p} 页无法翻页，已收集 ${collected.size} 页后停止`, 'warn')
+            break
+          }
+          entry = await waitForNativeResponse(module.id, p, sinceSeq, 12000)
+          if (!entry) {
+            addLog(`第 ${p} 页翻页后未拦截到新响应（超时 12s），已收集 ${collected.size} 页后停止`, 'warn')
+            break
+          }
+          const turnDelay = Math.floor(Math.random() * 500 + 500)
+          await sleep(turnDelay)
+        }
+        lastRequestedPage = p
+
+        const pageList = extractListData(entry.json, module)
+        if (pageList.length === 0) {
+          addLog(`第 ${p} 页响应未解析到列表数据，响应字段: [${describeResponseKeys(entry.json)}]`, 'warn')
+        } else {
+          addLog(`第 ${p} 页数据就绪：${pageList.length} 条`)
+        }
+        collected.set(p, pageList)
+        if (pageList.length < respPageSize && p < totalPages) {
+          addLog(`第 ${p} 页数据不足一页，视为最后一页`)
+          break
+        }
+      }
+
+      // 4) 按页码升序合并导出
+      const allItems = [...collected.keys()].sort((a, b) => a - b).flatMap(k => collected.get(k) || [])
+      addLog(`抓取完成！共收集 ${allItems.length} 条${module.label}数据，正在下载...`, 'success')
+      exportToJson(allItems, module)
+    } catch (err) {
+      addLog(`抓取过程中异常中断: ${err.message}`, 'error')
+      console.error('[美团数据导出]', err)
+    }
+  }
+
+  // ----------------------------------------------------
+  // 5. 导出入口：按模块策略分发
+  // ----------------------------------------------------
+  async function startScraping() {
+    const module = getActiveModule()
+    const context = getActiveContext()
+
+    if (!module || (!context && (nativeResponses[module.id] || []).length === 0)) {
+      addLog('未捕获到列表接口请求，请在页面上切换一次分页或点击查询！', 'error')
+      return
+    }
+
+    if (isExporting) {
+      addLog('抓取任务正在进行中，请勿重复点击', 'warn')
+      return
+    }
+
+    const maxPagesInput = parseInt(document.getElementById('mt-export-max-pages').value, 10) || 100
+    const pageSize = parseInt(document.getElementById('mt-export-page-size').value, 10) || 20
+
+    isExporting = true
+    setExportBtnState(true)
+    addLog(`开始抓取【${module.label}】...`)
+    try {
+      if (module.strategy === 'native') {
+        await runNativeScraping(module, maxPagesInput)
+      } else {
+        if (!context) {
+          addLog('未捕获到该模块的请求上下文，请先在页面上触发一次列表请求！', 'error')
+          return
+        }
+        await runReplayScraping(module, context, maxPagesInput, pageSize)
+      }
     } finally {
       isExporting = false
       setExportBtnState(false)
     }
   }
 
-  function exportToJson(data, type) {
+  function exportToJson(data, module) {
     if (!data || data.length === 0) {
-      addLog('暂无评价数据，跳过导出', 'warn')
+      addLog('暂无数据，跳过导出', 'warn')
       return
     }
 
-    const isFolded = type === 'folded'
     const meta = {
-      type: isFolded ? 'folded_reviews' : 'normal_reviews',
+      type: module ? module.jsonType : 'unknown',
+      strategy: module ? module.strategy : 'unknown',
       exportTime: new Date().toLocaleString(),
       totalCount: data.length,
       records: data,
@@ -330,19 +774,53 @@
       .toISOString()
       .replace(/[-:T.]/g, '')
       .slice(0, 14)
-    const prefix = isFolded ? '美团折叠评价导出' : '美团评价导出'
+    const prefix = module ? module.exportPrefix : '美团数据导出'
     a.href = url
     a.download = `${prefix}_${timestamp}.json`
     document.body.appendChild(a)
     a.click()
     document.body.removeChild(a)
     URL.revokeObjectURL(url)
-    addLog(`JSON 文件 (${prefix}) 已导出成功！`, 'success')
+    addLog(`JSON 文件（${prefix}）已导出成功！`, 'success')
   }
 
   // ----------------------------------------------------
-  // 3. UI 悬浮面板、最小化与本地状态恢复
+  // 6. UI 悬浮面板、最小化与本地状态恢复
   // ----------------------------------------------------
+  function formatClock(date) {
+    return date instanceof Date ? date.toTimeString().slice(0, 8) : ''
+  }
+
+  // 渲染「导出目标」下拉框：列出本页面已捕获参数的模块
+  function syncModuleSelect() {
+    const select = document.getElementById('mt-module-select')
+    if (!select) return
+
+    const target = activeModuleId
+    select.innerHTML = ''
+
+    const ids = Object.keys(capturedContexts)
+    if (ids.length === 0) {
+      const opt = document.createElement('option')
+      opt.value = ''
+      opt.textContent = '未同步（先在列表页触发请求）'
+      select.appendChild(opt)
+      select.disabled = true
+      return
+    }
+
+    select.disabled = false
+    for (const id of ids) {
+      const mod = MODULES.find(m => m.id === id)
+      if (!mod) continue
+      const opt = document.createElement('option')
+      opt.value = id
+      opt.textContent = `${mod.label}（同步于 ${formatClock(capturedContexts[id].updateTime)}）`
+      if (id === target) opt.selected = true
+      select.appendChild(opt)
+    }
+  }
+
   function initUI() {
     if (document.getElementById('mt-review-exporter-panel')) return
 
@@ -418,15 +896,19 @@
                     margin-bottom: 10px;
                     font-size: 12px;
                 }
-                .mt-mode-tag {
-                    font-weight: bold;
-                    color: #475569;
+                #mt-module-select {
+                    max-width: 175px;
+                    padding: 3px 6px;
+                    border: 1px solid #cbd5e1;
+                    border-radius: 4px;
+                    font-size: 12px;
+                    background: #ffffff;
+                    color: #1e293b;
+                    outline: none;
                 }
-                .mt-mode-tag.folded {
-                    color: #d97706;
-                }
-                .mt-mode-tag.normal {
-                    color: #2563eb;
+                #mt-module-select:disabled {
+                    color: #94a3b8;
+                    background: #f1f5f9;
                 }
                 .mt-form-row {
                     display: flex;
@@ -449,6 +931,11 @@
                 }
                 .mt-form-row input:focus {
                     border-color: #3b82f6;
+                }
+                .mt-form-row input:disabled {
+                    background: #f1f5f9;
+                    color: #94a3b8;
+                    cursor: not-allowed;
                 }
                 #mt-export-btn {
                     width: 100%;
@@ -531,7 +1018,7 @@
             <div id="mt-panel-header">
                 <div style="display: flex; align-items: center; gap: 6px;">
                     <span class="mt-status-dot" id="mt-status-dot"></span>
-                    <span>评价导出器</span>
+                    <span>美团数据导出器</span>
                 </div>
                 <div style="display: flex; align-items: center;">
                     <span id="mt-status-text" style="font-size: 11px; color: #94a3b8;">等待请求...</span>
@@ -540,8 +1027,10 @@
             </div>
             <div id="mt-panel-body">
                 <div class="mt-mode-bar">
-                    <span style="color: #64748b;">当前识别模式</span>
-                    <span id="mt-mode-tag" class="mt-mode-tag">未同步</span>
+                    <span style="color: #64748b;">导出目标</span>
+                    <select id="mt-module-select" disabled>
+                        <option value="">未同步</option>
+                    </select>
                 </div>
                 <div class="mt-form-row">
                     <label>最大抓取页数 (上限)</label>
@@ -560,7 +1049,7 @@
 
     const minBadge = document.createElement('div')
     minBadge.id = 'mt-min-badge'
-    minBadge.title = '点击展开评价导出面板（支持拖拽）'
+    minBadge.title = '点击展开数据导出面板（支持拖拽）'
     minBadge.innerHTML = `
             <span>📋</span>
             <span class="mt-status-dot mt-badge-dot" id="mt-min-status-dot"></span>
@@ -622,15 +1111,40 @@
       document.getElementById('mt-log-container').innerHTML = ''
     })
 
+    // 导出目标切换：在已捕获参数的模块之间切换，互不影响
+    const moduleSelect = document.getElementById('mt-module-select')
+    moduleSelect.addEventListener('change', () => {
+      activeModuleId = moduleSelect.value || null
+      const mod = getActiveModule()
+      if (mod) {
+        updateUIStatus(true, mod.label)
+        addLog(`已切换至【${mod.label}】的已捕获参数`)
+      }
+    })
+
     setupDraggable(panel, document.getElementById('mt-panel-header'), false, STORAGE_KEY_PANEL_POS)
     setupDraggable(minBadge, minBadge, true, STORAGE_KEY_BADGE_POS)
 
+    syncModuleSelect()
+    syncPageSizeInputState()
+
     // 若页面加载早期已捕获过请求，同步刷新 UI 状态
-    if (capturedContext.ready) {
-      updateUIStatus(true, capturedContext.type === 'folded' ? '折叠评论' : '常规评价')
+    if (activeModuleId && getActiveContext()) {
+      const mod = getActiveModule()
+      updateUIStatus(true, mod ? mod.label : '')
     }
 
-    addLog('面板初始化完成。支持【常规评价】与【折叠评论】自动识别。')
+    addLog(`面板初始化完成。已注册模块：${MODULES.map(m => m.label).join('、')}。`)
+  }
+
+  // 原生翻页模式下「单页数量」由页面自身控制，禁用输入框避免误解
+  function syncPageSizeInputState() {
+    const input = document.getElementById('mt-export-page-size')
+    if (!input) return
+    const mod = getActiveModule()
+    const isNative = !!(mod && mod.strategy === 'native')
+    input.disabled = isNative
+    input.title = isNative ? '原生翻页模式：每页条数由页面自身控制' : ''
   }
 
   function saveElementPosition(key, left, top) {
@@ -682,18 +1196,13 @@
     const dot = document.getElementById('mt-status-dot')
     const minDot = document.getElementById('mt-min-status-dot')
     const text = document.getElementById('mt-status-text')
-    const modeTag = document.getElementById('mt-mode-tag')
 
     if (isReady) {
       dot?.classList.add('active')
       minDot?.classList.add('active')
       if (text) {
-        text.textContent = '已同步参数'
+        text.textContent = modeLabel ? `已同步【${modeLabel}】` : '已同步参数'
         text.style.color = '#16a34a'
-      }
-      if (modeTag && modeLabel) {
-        modeTag.textContent = modeLabel
-        modeTag.className = `mt-mode-tag ${capturedContext.type}`
       }
     } else {
       dot?.classList.remove('active')
@@ -702,11 +1211,8 @@
         text.textContent = '等待请求...'
         text.style.color = '#94a3b8'
       }
-      if (modeTag) {
-        modeTag.textContent = '未同步'
-        modeTag.className = 'mt-mode-tag'
-      }
     }
+    syncPageSizeInputState()
   }
 
   function setExportBtnState(loading) {
