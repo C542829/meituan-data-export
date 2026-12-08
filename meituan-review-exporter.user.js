@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         美团/大众点评商家后台数据导出工具
 // @namespace    https://github.com/C542829/meituan-data-export
-// @version      1.1.1
-// @description  配置驱动的经营宝后台数据导出框架：支持「重发请求」与「原生翻页响应拦截」两种抓取策略，自动分页收集并导出 JSON；内置常规评价与折叠评论模块，新增导出列表仅需追加配置
+// @version      1.1.2
+// @description  配置驱动的经营宝后台数据导出框架：支持「重发请求」与「原生翻页响应拦截」两种抓取策略（响应拦截含 URL 匹配 + 内容嗅探双通道），自动分页收集并导出 JSON；内置常规评价与折叠评论模块，新增导出列表仅需追加配置
 // @author       C542829
 // @homepageURL  https://github.com/C542829/meituan-data-export
 // @supportURL   https://github.com/C542829/meituan-data-export/issues
@@ -53,11 +53,13 @@
       id: 'folded_reviews',
       label: '折叠评论',
       strategy: 'native',
+      // 实测：评价管理页(内嵌视图)的 listV2 响应为空壳 {code,msg}，真正的数据接口未公开；
+      // 响应捕获放宽到该前缀全部变体 + 内容嗅探兜底（见 matchNativeModule / sniffModuleFromContent）
       urlPatterns: ['/pcbottomshopreview/'],
-      responseUrlPatterns: ['/pcbottomshopreview/listV2'],
+      responseUrlPatterns: ['/pcbottomshopreview/'],
       pageParam: 'pageNo',
       sizeParam: 'pageSize',
-      listKeys: ['bottomReviewList', 'foldReviewList'],
+      listKeys: ['bottomReviewList', 'foldReviewList', 'foldList', 'foldedReviews'],
       exportPrefix: '美团折叠评价导出',
       jsonType: 'folded_reviews',
     },
@@ -113,6 +115,45 @@
     return null
   }
 
+  // 内容嗅探：响应体中按模块专属列表字段命中即收录（仅用模块自带的 listKeys，不含通用兜底键，避免误收无关数据）
+  function sniffModuleFromContent(json) {
+    if (!json || typeof json !== 'object') return null
+    for (const mod of MODULES) {
+      if (mod.strategy !== 'native') continue
+      const hit = findArrayDeep(json, mod.listKeys || [], 4)
+      if (hit && hit.some(it => it && typeof it === 'object' && !Array.isArray(it))) {
+        return mod
+      }
+    }
+    return null
+  }
+
+  // 诊断日志：记录未命中模块的 API 请求路径（按 方法+路径 去重），用于发现真实数据端点
+  const loggedRequestPaths = new Set()
+  const TRACKER_PATH_PATTERN = /(\/log|\/track|\/beacon|\/collect|\/monitor|\/metric|\/statistic|\/report|\/counter|\/compass|\/jank|\/perform)/i
+  const API_PATH_HINT_PATTERN = /(ajax|api|gateway|rpc|list|query|search|review|comment|rating|bottom|fold|growth|merchant|platform|order|shop)/i
+
+  function logUnmatchedRequest(url, method) {
+    try {
+      const u = new URL(url, window.location.origin)
+      if (u.origin !== window.location.origin) return // 只关注同源业务接口
+      const path = u.pathname
+      const lower = path.toLowerCase()
+      if (TRACKER_PATH_PATTERN.test(lower)) return
+      const isPost = method !== 'GET'
+      if (!isPost && !API_PATH_HINT_PATTERN.test(lower)) return
+      const key = `${method} ${path}`
+      if (loggedRequestPaths.has(key)) return
+      loggedRequestPaths.add(key)
+      if (loggedRequestPaths.size <= 80) {
+        const params = [...u.searchParams.keys()].filter(k => k !== 'mtgsig').join('&')
+        addLog(`[请求] ${method} ${path}${params ? `?${params}` : ''}`)
+      }
+    } catch (e) {
+      /* 忽略无法解析的 URL */
+    }
+  }
+
   function classifyBody(rawBody) {
     if (rawBody === null || rawBody === undefined || rawBody === '') return 'none'
     if (typeof rawBody === 'string') {
@@ -154,17 +195,41 @@
     addLog(`已同步【${module.label}】接口参数 (${capturedContexts[module.id].method})`)
   }
 
-  function recordNativeResponse(module, url, json) {
-    if (!json || typeof json !== 'object') return
-    let pageNo = 1
-    let pageSize = null
+  function describeUrlForLog(url) {
+    try {
+      const u = new URL(url, window.location.origin)
+      const params = [...u.searchParams.keys()].filter(k => k !== 'mtgsig').join('&')
+      const query = params ? `?${params}` : ''
+      return `${u.pathname}${query}`.slice(0, 140)
+    } catch (e) {
+      return String(url).slice(0, 140)
+    }
+  }
+
+  function parsePageNoFromUrl(url) {
     try {
       const sp = new URL(url, window.location.origin).searchParams
-      pageNo = parseInt(sp.get('pageNo') || sp.get('pageNum') || sp.get('page'), 10) || 1
-      pageSize = parseInt(sp.get('pageSize') || sp.get('limit') || sp.get('size'), 10) || null
+      const raw = sp.get('pageNo') || sp.get('pageNum') || sp.get('page') || sp.get('pageIndex')
+      return raw ? parseInt(raw, 10) || null : null
     } catch (e) {
-      /* 保留默认 pageNo=1 */
+      return null
     }
+  }
+
+  function parsePageSizeFromUrl(url) {
+    try {
+      const sp = new URL(url, window.location.origin).searchParams
+      const raw = sp.get('pageSize') || sp.get('limit') || sp.get('size') || sp.get('perPage')
+      return raw ? parseInt(raw, 10) || null : null
+    } catch (e) {
+      return null
+    }
+  }
+
+  function recordNativeResponse(module, url, json, pageNoOverride = undefined) {
+    if (!json || typeof json !== 'object') return
+    const pageNo = pageNoOverride !== undefined ? pageNoOverride : parsePageNoFromUrl(url)
+    const pageSize = parsePageSizeFromUrl(url)
     const list = (nativeResponses[module.id] = nativeResponses[module.id] || [])
     list.unshift({ seq: ++nativeSeq, url, pageNo, pageSize, json, time: new Date() })
     if (list.length > 30) list.length = 30
@@ -174,7 +239,9 @@
       syncModuleSelect()
       updateUIStatus(true, module.label)
     }
-    addLog(`已拦截【${module.label}】第 ${pageNo} 页响应`)
+    addLog(`已拦截【${module.label}】响应 页码=${pageNo ?? '?'} ← ${describeUrlForLog(url)}`)
+    const preview = JSON.stringify(json)
+    addLog(`[响应预览] ${preview.slice(0, 220)}${preview.length > 220 ? '…' : ''}`)
   }
 
   function getActiveContext() {
@@ -205,11 +272,13 @@
         plainHeaders = Object.assign({}, headers)
       }
       recordContext(apiModule, url, method, plainHeaders, body)
+    } else {
+      logUnmatchedRequest(url, method.toUpperCase())
     }
 
     const response = await originalFetch.apply(this, args)
 
-    // native 策略：旁路克隆响应，收集页面自身请求返回的数据
+    // native 策略：旁路收集页面自身请求返回的数据（URL 命中 + 内容嗅探双通道）
     try {
       const nativeModule = matchNativeModule(url)
       if (nativeModule && response.ok) {
@@ -217,6 +286,20 @@
         clone
           .json()
           .then(json => recordNativeResponse(nativeModule, url, json))
+          .catch(() => {})
+      } else if (response.ok) {
+        const clone = response.clone()
+        clone
+          .text()
+          .then(text => {
+            try {
+              const json = JSON.parse(text)
+              const sniffed = sniffModuleFromContent(json)
+              if (sniffed) recordNativeResponse(sniffed, url, json, parsePageNoFromUrl(url))
+            } catch (e) {
+              /* 非 JSON 响应，忽略 */
+            }
+          })
           .catch(() => {})
       }
     } catch (e) {
@@ -253,16 +336,38 @@
     if (nativeModule) {
       this.addEventListener('load', () => {
         try {
+          let json = null
           if (this.responseType === '' || this.responseType === 'text') {
-            recordNativeResponse(nativeModule, this._reqUrl, JSON.parse(this.responseText))
+            json = JSON.parse(this.responseText)
           } else if (this.responseType === 'json' && this.response) {
-            recordNativeResponse(nativeModule, this._reqUrl, this.response)
+            json = this.response
           }
+          if (json) recordNativeResponse(nativeModule, this._reqUrl, json)
         } catch (e) {
           /* 旁路拦截失败不影响页面 */
         }
       })
+    } else {
+      // 内容嗅探兜底：URL 未命中但响应体含模块列表字段时自动收录
+      this.addEventListener('load', () => {
+        try {
+          let json = null
+          if (this.responseType === '' || this.responseType === 'text') {
+            json = JSON.parse(this.responseText)
+          } else if (this.responseType === 'json' && this.response) {
+            json = this.response
+          }
+          if (json) {
+            const sniffed = sniffModuleFromContent(json)
+            if (sniffed) recordNativeResponse(sniffed, this._reqUrl, json, parsePageNoFromUrl(this._reqUrl))
+          }
+        } catch (e) {
+          /* 非 JSON 响应，忽略 */
+        }
+      })
     }
+    // 诊断：记录未匹配模块的请求路径（去重），用于发现真实数据端点
+    logUnmatchedRequest(this._reqUrl, (this._reqMethod || 'GET').toUpperCase())
     return originalSend.apply(this, [body])
   }
 
@@ -275,48 +380,101 @@
     return Object.prototype.hasOwnProperty.call(obj, key)
   }
 
-  function extractListData(resJson, module) {
-    if (!resJson) return []
-    const data = resJson.data !== undefined ? resJson.data : resJson
-
-    if (Array.isArray(data)) return data
-    if (data && typeof data === 'object') {
-      const candidateKeys = [...((module && module.listKeys) || []), ...GENERIC_LIST_KEYS]
-      for (const key of candidateKeys) {
-        if (Array.isArray(data[key])) return data[key]
+  // 深度搜索（BFS）：在对象树中按键名查找数组/数字，兼容网关+业务双层嵌套信封
+  function findArrayDeep(root, keys, maxDepth = 4) {
+    const keySet = new Set(keys)
+    const queue = [[root, 0]]
+    const seen = new Set()
+    while (queue.length) {
+      const [node, depth] = queue.shift()
+      if (!node || typeof node !== 'object' || seen.has(node)) continue
+      seen.add(node)
+      for (const key of Object.keys(node)) {
+        const val = node[key]
+        if (Array.isArray(val) && keySet.has(key)) return val
+        if (val && typeof val === 'object' && !Array.isArray(val) && depth < maxDepth) {
+          queue.push([val, depth + 1])
+        }
       }
-      if (data.page && Array.isArray(data.page.records)) return data.page.records
-      if (data.page && Array.isArray(data.page.list)) return data.page.list
+    }
+    return null
+  }
+
+  function findNumberDeep(root, keys, maxDepth = 4) {
+    const keySet = new Set(keys)
+    const queue = [[root, 0]]
+    const seen = new Set()
+    while (queue.length) {
+      const [node, depth] = queue.shift()
+      if (!node || typeof node !== 'object' || seen.has(node)) continue
+      seen.add(node)
+      for (const key of Object.keys(node)) {
+        const val = node[key]
+        if (typeof val === 'number' && keySet.has(key)) return val
+        if (val && typeof val === 'object' && depth < maxDepth) {
+          queue.push([val, depth + 1])
+        }
+      }
+    }
+    return null
+  }
+
+  // 启发式兜底：整棵树中最大的「对象数组」（明确记录命中路径，便于后续固化配置）
+  function findLargestObjectArrayDeep(root, maxDepth = 5) {
+    let best = null
+    let bestLen = 0
+    let bestPath = ''
+    const walk = (node, depth, path) => {
+      if (!node || typeof node !== 'object' || depth > maxDepth) return
+      if (Array.isArray(node)) {
+        const objItems = node.filter(it => it && typeof it === 'object' && !Array.isArray(it))
+        if (objItems.length > bestLen) {
+          bestLen = objItems.length
+          best = objItems
+          bestPath = path
+        }
+        return // 数组内不再下钻
+      }
+      for (const key of Object.keys(node)) walk(node[key], depth + 1, `${path}.${key}`)
+    }
+    walk(root, 0, '$')
+    return best ? { items: best, path: bestPath } : null
+  }
+
+  // debug=true 时才输出启发式命中日志（探测循环中调用会传 false 避免刷屏）
+  function extractListData(resJson, module, debug = false) {
+    if (!resJson) return []
+    const root = resJson.data !== undefined ? resJson.data : resJson
+
+    if (Array.isArray(root)) return root
+    if (root && typeof root === 'object') {
+      const candidateKeys = [...((module && module.listKeys) || []), ...GENERIC_LIST_KEYS]
+      const hit = findArrayDeep(root, candidateKeys, 4)
+      if (hit) return hit
+
+      const fallback = findLargestObjectArrayDeep(root, 5)
+      if (fallback && fallback.items.length > 0) {
+        if (debug) {
+          addLog(
+            `列表字段未按配置命中，启发式采用字段 ${fallback.path}（${fallback.items.length} 条），建议把该字段加入模块 listKeys`,
+            'warn'
+          )
+        }
+        return fallback.items
+      }
     }
     return []
   }
 
   function extractTotalInfo(resJson, pageSize) {
-    const data = resJson && resJson.data && typeof resJson.data === 'object' ? resJson.data : resJson
-    if (!data || typeof data !== 'object') return { totalCount: null, totalPages: null }
+    const root = resJson && resJson.data !== undefined ? resJson.data : resJson
+    if (!root || typeof root !== 'object') return { totalCount: null, totalPages: null }
 
-    let totalCount = null
-    const countKeys = ['totalSize', 'totalCount', 'total', 'recordCount', 'count']
-    for (const key of countKeys) {
-      if (typeof data[key] === 'number') {
-        totalCount = data[key]
-        break
-      }
-    }
-
-    let totalPages = null
-    const pageKeys = ['totalPage', 'totalPages', 'pageCount']
-    for (const key of pageKeys) {
-      if (typeof data[key] === 'number') {
-        totalPages = data[key]
-        break
-      }
-    }
-
+    const totalCount = findNumberDeep(root, ['totalSize', 'totalCount', 'total', 'recordCount', 'count'], 4)
+    let totalPages = findNumberDeep(root, ['totalPage', 'totalPages', 'pageCount'], 4)
     if (totalPages === null && totalCount !== null && pageSize > 0) {
       totalPages = Math.ceil(totalCount / pageSize)
     }
-
     return { totalCount, totalPages }
   }
 
@@ -621,6 +779,42 @@
     })()
   }
 
+  // 判断某条响应能否解析出列表数据（探测阶段关闭启发式日志，避免刷屏）
+  function entryHasItems(module, entry) {
+    return extractListData(entry.json, module, false).length > 0
+  }
+
+  // 从缓冲区挑出第 pageNo 页的响应：优先「页码匹配且有数据」；allowAnyFallback 仅用于第 1 页，
+  // 且只接受页码未识别（null）的条目，避免把其他页的数据误标为本页
+  function pickEntryForPage(module, pageNo, usedSeqs, allowAnyFallback) {
+    const list = nativeResponses[module.id] || []
+    for (const r of list) {
+      if (r.pageNo === pageNo && !usedSeqs.has(r.seq) && entryHasItems(module, r)) return r
+    }
+    if (allowAnyFallback) {
+      for (const r of list) {
+        if (!usedSeqs.has(r.seq) && entryHasItems(module, r) && (r.pageNo === null || r.pageNo === pageNo)) {
+          return r
+        }
+      }
+    }
+    return null
+  }
+
+  // 翻页后等待任何「带数据」的新响应（页码参数名未知时按到达顺序归位）
+  function waitForEntryWithItems(module, sinceSeq, timeoutMs) {
+    return (async () => {
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
+        const list = nativeResponses[module.id] || []
+        const hit = list.find(r => r.seq > sinceSeq && entryHasItems(module, r))
+        if (hit) return hit
+        await sleep(200)
+      }
+      return null
+    })()
+  }
+
   async function runNativeScraping(module, maxPagesInput) {
     const buffer = () => nativeResponses[module.id] || []
 
@@ -632,26 +826,37 @@
     addLog('原生翻页模式：脚本将驱动页面分页条自动翻页，抓取期间请勿手动操作页面...')
 
     try {
-      // 1) 确保缓冲区里有第 1 页的响应（没有则点击页码 1 触发）
-      let sinceSeq = nativeSeq
-      if (!buffer().some(r => r.pageNo === 1)) {
+      const usedSeqs = new Set()
+
+      // 1) 确保拿到第 1 页有数据的响应（缓冲区没有则点击页码 1 触发）
+      let entry = pickEntryForPage(module, 1, usedSeqs, true)
+      if (!entry) {
+        const sinceSeq = nativeSeq
         const pager0 = findPagerContext()
         if (!pager0 || !turnToPage(pager0, 1, false)) {
-          addLog('缓冲区中没有第 1 页响应，且无法驱动翻页，请回到第 1 页后重试', 'error')
+          addLog('缓冲区中没有第 1 页数据响应，且无法驱动翻页，请回到第 1 页后重试', 'error')
           return
         }
-        const hit = await waitForNativeResponse(module.id, 1, sinceSeq, 10000)
-        if (!hit) {
-          addLog('点击页码 1 后未拦截到新响应（页面可能未变化），请手动回到第 1 页后重试', 'error')
+        entry = await waitForEntryWithItems(module, sinceSeq, 10000)
+        if (!entry) {
+          addLog('点击页码 1 后未拦截到含数据的响应，请手动回到第 1 页后重试', 'error')
           return
         }
       }
+      usedSeqs.add(entry.seq)
 
-      // 2) 计算总页数：优先响应内的 total 字段，兜底用分页条上的最大页码
-      const firstResp = buffer().find(r => r.pageNo === 1)
-      const respPageSize = firstResp.pageSize || 10
-      const { totalCount, totalPages: calcPages } = extractTotalInfo(firstResp.json, respPageSize)
-      let totalPages = calcPages
+      // 2) 计算总页数：优先响应内的 total 字段（遍历全部候选响应），兜底用分页条上的最大页码
+      const respPageSize = entry.pageSize || 10
+      let totalCount = null
+      let totalPages = null
+      for (const r of buffer()) {
+        const info = extractTotalInfo(r.json, r.pageSize || respPageSize)
+        if (info.totalPages !== null || info.totalCount !== null) {
+          totalCount = info.totalCount
+          totalPages = info.totalPages
+          break
+        }
+      }
       if (totalPages === null) {
         const pager = findPagerContext()
         if (pager && pager.numbers.size > 0) {
@@ -667,36 +872,41 @@
         addLog(`预计抓取 ${totalPages} 页`)
       }
 
-      // 3) 逐页收集：缓冲区已有该页响应则直接取，否则驱动翻页并等待新响应
+      // 3) 逐页收集：缓冲区已有该页数据则直接取，否则驱动翻页并等待含数据的新响应
       const collected = new Map() // pageNo -> items
-      let lastRequestedPage = 0
-      for (let p = 1; p <= totalPages; p++) {
-        let entry = buffer().find(r => r.pageNo === p)
-        if (!entry) {
-          sinceSeq = nativeSeq
+      let lastRequestedPage = 1
+      const firstList = extractListData(entry.json, module, true)
+      addLog(`第 1 页数据就绪：${firstList.length} 条`)
+      collected.set(1, firstList)
+      if (firstList.length > 0 && firstList.length < respPageSize && 1 < totalPages) {
+        addLog(`第 1 页数据不足一页，视为最后一页`)
+        totalPages = 1
+      }
+
+      for (let p = 2; p <= totalPages; p++) {
+        let pageEntry = pickEntryForPage(module, p, usedSeqs, false)
+        if (!pageEntry) {
+          const sinceSeq = nativeSeq
           const pager = findPagerContext()
           if (!pager || !turnToPage(pager, p, p === lastRequestedPage + 1)) {
             addLog(`第 ${p} 页无法翻页，已收集 ${collected.size} 页后停止`, 'warn')
             break
           }
-          entry = await waitForNativeResponse(module.id, p, sinceSeq, 12000)
-          if (!entry) {
-            addLog(`第 ${p} 页翻页后未拦截到新响应（超时 12s），已收集 ${collected.size} 页后停止`, 'warn')
+          pageEntry = await waitForEntryWithItems(module, sinceSeq, 12000)
+          if (!pageEntry) {
+            addLog(`第 ${p} 页翻页后未拦截到含数据的响应（超时 12s），已收集 ${collected.size} 页后停止`, 'warn')
             break
           }
           const turnDelay = Math.floor(Math.random() * 500 + 500)
           await sleep(turnDelay)
         }
+        usedSeqs.add(pageEntry.seq)
         lastRequestedPage = p
 
-        const pageList = extractListData(entry.json, module)
-        if (pageList.length === 0) {
-          addLog(`第 ${p} 页响应未解析到列表数据，响应字段: [${describeResponseKeys(entry.json)}]`, 'warn')
-        } else {
-          addLog(`第 ${p} 页数据就绪：${pageList.length} 条`)
-        }
+        const pageList = extractListData(pageEntry.json, module, true)
+        addLog(`第 ${p} 页数据就绪：${pageList.length} 条`)
         collected.set(p, pageList)
-        if (pageList.length < respPageSize && p < totalPages) {
+        if (pageList.length > 0 && pageList.length < respPageSize && p < totalPages) {
           addLog(`第 ${p} 页数据不足一页，视为最后一页`)
           break
         }
